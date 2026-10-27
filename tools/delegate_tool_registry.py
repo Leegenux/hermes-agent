@@ -66,25 +66,7 @@ def _unregister_subagent(subagent_id: str, *, agent: Any = None, stopping: bool 
         sid = record.get("subagent_id")
         if not sid:
             return
-        retained = {k: record.get(k) for k in ("goal", "delegation_id", "owner_agent_session_id")}
-        owners = set()
-        prev = _recent_subagents.get(sid)
-        if prev is not None:
-            owners.update(owner for owner in prev.get("ancestor_owner_session_ids", ()) if owner)
-            if prev.get("owner_agent_session_id"):
-                owners.add(prev["owner_agent_session_id"])
-        cur = record.get("agent")
-        for _ in range(8):
-            ref = getattr(cur, "_delegate_parent_ref", None)
-            cur = ref() if callable(ref) else None
-            if cur is None:
-                break
-            owner_sid = getattr(cur, "session_id", None)
-            if isinstance(owner_sid, str) and owner_sid:
-                owners.add(owner_sid)
-        retained["ancestor_owner_session_ids"] = owners
-        retained["state"] = "stopping" if stopping else "resumable"
-        _recent_subagents[sid] = retained
+        _recent_subagents[sid] = {k: record.get(k) for k in ("goal", "delegation_id", "owner_agent_session_id")}
         resume = _resume_spec(record)
         if resume is not None:
             _recent_subagents[sid]["resume"] = resume
@@ -98,6 +80,17 @@ def _mark_subagent_resumable(subagent_id: str, retained: Optional[dict[str, Any]
     with _active_subagents_lock:
         if retained is not None and _recent_subagents.get(subagent_id) is retained:
             retained["state"] = "resumable"
+
+def _resume_spec(record: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Route, toolsets, goal/context (its system prompt), model and the session holding its transcript: what
+    action='continue' rebuilds a finished child from. None for children delegate_task did not build (no route
+    stamped by ``_build_children``) and for children without a session id."""
+    child = record.get("agent")
+    build = getattr(child, "_delegate_resume", None)
+    session_id = getattr(child, "session_id", None)
+    if not isinstance(build, dict) or "route" not in build or not isinstance(session_id, str) or not session_id:
+        return None
+    return {**build, "session_id": session_id, "model": record.get("model")}
 
 def _resume_spec(record: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Route, toolsets, goal/context (its system prompt), model and the session holding its transcript: what

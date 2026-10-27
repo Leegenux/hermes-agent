@@ -239,7 +239,7 @@ def _build_child_agent(
     # action='continue' rebuilds a finished child under its own id and session (tools/delegate_tool_continue.py).
     subagent_id: Optional[str] = None,
     session_id: Optional[str] = None,
-    expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses
+    expect_endpoint: Optional[tuple] = None,  # the (provider, base_url) it first ran on; a different one refuses
 ):
     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
     inheritance so children can run on a different provider:model pair. ``profile_home`` builds (and later runs,
@@ -291,7 +291,7 @@ def _build_child_agent(
         )
         # An inherited route re-resolves from the parent, which may have switched provider since: its transcript
         # must not continue on another backend (or send another provider's key to its endpoint).
-        if expect_endpoint is not None and endpoint_identity(rt["provider"], rt["base_url"]) != tuple(expect_endpoint):
+        if expect_endpoint is not None and (rt["provider"], rt["base_url"]) != tuple(expect_endpoint):
             raise ValueError(
                 f"Subagent '{subagent_id}' ran on provider '{expect_endpoint[0]}', and its route now resolves to "
                 f"provider '{rt['provider']}' or a different endpoint (the parent switched since), so its "
@@ -327,8 +327,7 @@ def _build_child_agent(
                         (lambda text: _safe_progress(child_progress_cb, "_thinking", text) if text else None)
                         if child_progress_cb else None
                     ),
-                    session_db=child_session_db, persistence=child_persistence, parent_session_id=parent_sid,
-                    request_overrides=request_overrides,
+                    session_db=child_session_db, parent_session_id=parent_sid, request_overrides=request_overrides,
                     session_id=session_id or getattr(child_session_db, "reserved_session_id", None),
                     tool_progress_callback=child_progress_cb,
                     iteration_budget=None,  # fresh budget per subagent
@@ -383,8 +382,7 @@ def _build_child_agent(
         child._session_init_model_config[SUBAGENT_ID_KEY] = subagent_id
     child._delegate_profile_home = profile_home  # _ChildRun.await_child runs the conversation in this scope
     child._delegate_resume = {  # for action='continue'
-        "goal": goal, "context": context, "toolsets": list(child_toolsets),
-        "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
+        "goal": goal, "context": context, "toolsets": list(child_toolsets), "endpoint": (rt["provider"], rt["base_url"]),
     }
     if child_pool is not None:
         child._credential_pool = child_pool
@@ -922,8 +920,8 @@ DELEGATE_TASK_SCHEMA = {
             "subagent_id": _p("string", "Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list')."),
             "message": _p(
                 "string",
-                "Required for action='steer': the course correction, delivered to the child as a user "
-                "message after its current tool calls. Be directive and specific. "
+                "Required for action='steer': the course correction, appended to "
+                "the child's next tool result mid-run. Be directive and specific. "
                 "For 'continue': the child's next instruction.",
             ),
         },
