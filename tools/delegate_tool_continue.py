@@ -86,6 +86,7 @@ def _refusal(parent_agent: Any) -> Optional[str]:
 
 def _start(
     sid: str, message: str, spec: dict[str, Any], parent_agent: Any, background: bool,
+    record: Optional[dict[str, Any]] = None, message_meta: Optional[dict[str, Any]] = None,
 ) -> tuple[Optional[str], Optional[str]]:
     """Rebuild, hydrate and dispatch the continued child: ``(tool result JSON, None)`` or ``(None, error)`` when
     it was refused before anything ran."""
@@ -121,6 +122,12 @@ def _start(
             return None, err
         db.reopen_session(session_id)  # its close() ended it; the continued child's close() ends it again
         children[0][2]._delegate_continue_history = history
+        if message_meta:
+            children[0][2]._delegate_message_meta = dict(message_meta)
+        from tools.delegate_tool_resumable import hold_claim, last_workspace
+        children[0][2]._delegate_continue_workspace = last_workspace(parent_agent, sid)
+        if record is not None:  # a run that fails before it records itself hands the claim back
+            hold_claim(children[0][2], parent_agent, sid, record)
     batch = _Batch(
         task_list, [(0, task_list[0], children[0][2])], parent_agent, route.creds, None, "leaf",
         _get_max_concurrent_children(), live_id, writers, paths, *origin, time.monotonic(), live_home=live_home,
@@ -128,7 +135,8 @@ def _start(
     return _run_batch(batch, background), None
 
 
-def continue_subagent(subagent_id: Optional[str], message: Optional[str], parent_agent: Any, *, background: bool) -> str:
+def continue_subagent(subagent_id: Optional[str], message: Optional[str], parent_agent: Any, *, background: bool,
+                      message_meta: Optional[dict[str, Any]] = None) -> str:
     """delegate_task(action='continue'): validate ownership and finished state, then run ``message`` as the
     child's next turn. Returns the usual dispatch handle (new delegation_id, same subagent_id) or, where the
     session joins children inline, the joined result."""
@@ -143,7 +151,7 @@ def continue_subagent(subagent_id: Optional[str], message: Optional[str], parent
     if spec is None:
         return tool_error(err)
     try:
-        result, err = _start(sid, text, spec, parent_agent, background)
+        result, err = _start(sid, text, spec, parent_agent, background, record, message_meta=message_meta)
     except Exception as exc:
         logger.warning("delegate_task continue of %s failed before dispatch", sid, exc_info=True)
         result, err = None, f"Could not continue subagent '{sid}': {exc}"

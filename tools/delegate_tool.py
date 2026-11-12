@@ -268,6 +268,7 @@ def _build_child_agent(
     child_prompt = _build_child_system_prompt(
         workspace_path=_resolve_workspace_hint(parent_agent), role=effective_role,
         max_spawn_depth=max_spawn, child_depth=child_depth,
+        messaging_available="agent_messaging" in child_toolsets,
     )
     parent_api_key = getattr(parent_agent, "api_key", None)
     if (not parent_api_key) and hasattr(parent_agent, "_client_kwargs"):
@@ -359,6 +360,15 @@ def _build_child_agent(
     child_session_ref["session_id"] = getattr(child, "session_id", "") or ""
     child._progress_identity_ref = child_session_ref
     child._delegate_depth, child._delegate_role = child_depth, effective_role  # post-degrade role
+    # Stable same-tree identity: every descendant carries its tree root and the
+    # profile whose state.db it writes, so messaging can fail closed across trees
+    # and profiles without trusting model-supplied ids.
+    _parent_root = getattr(parent_agent, "_delegate_root_session_id", None)
+    if not isinstance(_parent_root, str) or not _parent_root:
+        _parent_root = getattr(parent_agent, "session_id", None)
+    child._delegate_root_session_id = _parent_root if isinstance(_parent_root, str) and _parent_root else None
+    from tools.delegate_tool_messages import _profile_key as _delegate_profile_key
+    child._delegate_profile_key = _delegate_profile_key(parent_agent)
     # Plugins see one conversation per delegation tree.
     from agent.prompt_cache_scope import conversation_id, sibling_cache_scope
     child._inherited_conversation_id = conversation_id(parent_agent)
@@ -382,7 +392,10 @@ def _build_child_agent(
         child._session_init_model_config[SUBAGENT_ID_KEY] = subagent_id
     child._delegate_profile_home = profile_home  # _ChildRun.await_child runs the conversation in this scope
     child._delegate_resume = {  # for action='continue'
-        "goal": goal, "context": context, "toolsets": list(child_toolsets), "endpoint": (rt["provider"], rt["base_url"]),
+        "goal": goal, "context": context, "toolsets": list(child_toolsets),
+        "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
+        "root_session_id": child._delegate_root_session_id,
+        "profile_key": child._delegate_profile_key,
     }
     if child_pool is not None:
         child._credential_pool = child_pool

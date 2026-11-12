@@ -450,6 +450,9 @@ def _register_child(
         "owner_agent_session_id": (
             str(getattr(child, "_parent_session_id", "") or "") or str(getattr(parent_agent, "session_id", "") or "") or None
         ),
+        "root_session_id": getattr(child, "_delegate_root_session_id", None),
+        "profile_key": getattr(child, "_delegate_profile_key", None),
+        "accepting_messages": True,
         # Immutable live gateway/TUI session that commissioned this child.
         # Empty outside those hosts; RPC authority fails closed.
         "owner_session_id": owner_session_id,
@@ -1008,6 +1011,12 @@ class _ChildRun:
             worker_thread_holder["t"] = threading.current_thread()
             from agent.delegation_context import delegated_child_context
             from tools.delegate_tool_routes import child_profile_scope
+            # A cold continuation carrying a same-tree message becomes delivered
+            # only when its user turn actually enters the child conversation.
+            _msg_meta = getattr(child, "_delegate_message_meta", None)
+            if isinstance(_msg_meta, dict) and _msg_meta.get("message_id"):
+                from tools.delegate_tool_messages import mark_message_delivered
+                mark_message_delivered(str(_msg_meta["message_id"]))
             # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
             with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
                 return child.run_conversation(

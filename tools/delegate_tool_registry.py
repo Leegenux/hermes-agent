@@ -53,6 +53,7 @@ def _register_subagent(record: dict[str, Any]) -> None:
     if not sid:
         return
     record.setdefault("accepting_steer", True)
+    record.setdefault("accepting_messages", True)
     with _active_subagents_lock:
         _active_subagents[sid] = record
 
@@ -63,10 +64,38 @@ def _unregister_subagent(subagent_id: str, *, agent: Any = None, stopping: bool 
         if record is None or not (agent is None or record.get("agent") is agent):
             return
         _active_subagents.pop(subagent_id, None)
+        record["accepting_messages"] = False
+        record["accepting_steer"] = False
+        _agent = record.get("agent")
+        if _agent is not None:
+            from tools.delegate_tool_messages import reject_undelivered_inbox
+            reject_undelivered_inbox(_agent, "target_finished_before_delivery")
         sid = record.get("subagent_id")
         if not sid:
             return
-        _recent_subagents[sid] = {k: record.get(k) for k in ("goal", "delegation_id", "owner_agent_session_id")}
+        retained = {k: record.get(k) for k in (
+            "goal", "delegation_id", "owner_agent_session_id", "root_session_id", "profile_key", "parent_id",
+        )}
+        retained["subagent_id"] = sid
+        retained["session_id"] = str(getattr(record.get("agent"), "session_id", "") or "") or None
+        owners = set()
+        prev = _recent_subagents.get(sid)
+        if prev is not None:
+            owners.update(owner for owner in prev.get("ancestor_owner_session_ids", ()) if owner)
+            if prev.get("owner_agent_session_id"):
+                owners.add(prev["owner_agent_session_id"])
+        cur = record.get("agent")
+        for _ in range(8):
+            ref = getattr(cur, "_delegate_parent_ref", None)
+            cur = ref() if callable(ref) else None
+            if cur is None:
+                break
+            owner_sid = getattr(cur, "session_id", None)
+            if isinstance(owner_sid, str) and owner_sid:
+                owners.add(owner_sid)
+        retained["ancestor_owner_session_ids"] = owners
+        retained["state"] = "stopping" if stopping else "resumable"
+        _recent_subagents[sid] = retained
         resume = _resume_spec(record)
         if resume is not None:
             _recent_subagents[sid]["resume"] = resume
@@ -113,6 +142,7 @@ def _close_subagent_steering(subagent_id: str, agent: Any) -> Optional[str]:
         if record is None or record.get("agent") is not agent:
             return None
         record["accepting_steer"] = False
+        record["accepting_messages"] = False
         drain = getattr(agent, "_drain_pending_steer", None)
         if not callable(drain):
             return None
