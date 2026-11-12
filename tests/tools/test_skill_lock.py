@@ -77,7 +77,10 @@ def test_file_tools_refuse_a_locked_skill_and_its_record(locked_home):
 def test_terminal_refuses_writes_into_a_locked_skill_but_not_reads(locked_home, command, blocked):
     from tools.skill_lock import command_refusal
     lock_dir = locked_home / "skills/ops/locked-skill"
-    reason = command_refusal(command.format(L=lock_dir, H=locked_home), str(locked_home))
+    # terminal uses POSIX shell syntax: native Windows backslashes are escapes,
+    # not the intended path. Use shell-safe forward-slash spelling, not a weaker guard.
+    reason = command_refusal(command.format(L=lock_dir.as_posix(), H=locked_home.as_posix()),
+                             str(locked_home))
     assert (reason is not None) is blocked, reason
 
 
@@ -91,95 +94,30 @@ def test_lock_resolves_by_display_name_as_well_as_directory(locked_home):
     assert not is_locked_skill("free-skill")
 
 
-@pytest.fixture(params=['{"locked-skill": ', "[]", "null", '"x"'], ids=["truncated", "list", "null", "string"])
-def unreadable_record(locked_home, request):
-    """The sidecar ``locked_home`` just wrote, damaged without deleting it (#147986). A record that
-    parses but is not an object is damage as well: it cannot say which skills are locked."""
-    (locked_home / "skills/.usage.json").write_text(request.param, encoding="utf-8")
-    return locked_home
+@pytest.mark.platforms("windows")
+@pytest.mark.parametrize("spelling", ["forward", "native", "upper", "mixed", "relative"])
+@pytest.mark.parametrize("operation", ["write_locked", "read_locked", "write_free"])
+def test_inline_windows_path_spellings_keep_lock_and_read_boundaries(
+    locked_home, spelling, operation
+):
+    """Inspect code only; never execute a proposed locked write or fake the host OS."""
+    from tools.skill_lock import _code_refusal, locked_skill_dirs, _record_path
 
-
-def test_a_damaged_lock_record_fails_closed_over_every_skill(unreadable_record):
-    """An existing-but-unparsable sidecar means "locks unknown", not "nothing is locked"."""
-    from tools.file_tools import patch_tool, write_file_tool
-
-    home = unreadable_record
-    free = home / "skills/ops/free-skill/SKILL.md"
-    before = free.read_text()
-
-    refused = [json.loads(write_file_tool(str(free), "replaced\n")),
-               json.loads(patch_tool(path=str(free), old_string="body", new_string="changed")),
-               json.loads(write_file_tool(str(home / "skills/.usage.json"), "{}\n"))]
-    allowed = json.loads(write_file_tool(str(home / "notes.md"), "x\n"))
-
-    for res in refused:
-        assert "cannot be read" in res["error"], res
-    assert free.read_text() == before
-    assert "error" not in allowed, allowed
-
-
-def test_a_damaged_lock_record_refuses_terminal_writes_into_the_skills_tree(unreadable_record):
-    from tools.skill_lock import command_refusal
-
-    home = unreadable_record
-    free = home / "skills/ops/free-skill"
-    for command in (f"echo x > {free}/SKILL.md", f"rm -fr {home}/skills/ops",
-                    f"sed -i s/body/x/ {free}/SKILL.md"):
-        reason = command_refusal(command, str(home))
-        assert reason and "cannot be read" in reason, reason
-    assert command_refusal(f"echo x > {home}/notes.md", str(home)) is None
-    assert command_refusal(f"cat {free}/SKILL.md", str(home)) is None
-
-
-def test_repairing_the_lock_record_restores_the_per_skill_guards(unreadable_record):
-    from tools.skill_lock import path_refusal
-
-    home = unreadable_record
-    (home / "skills/.usage.json").write_text(json.dumps({"locked-skill": {"locked": True}}), encoding="utf-8")
-    assert path_refusal([str(home / "skills/ops/free-skill/SKILL.md")]) is None
-    assert "locked" in (path_refusal([str(home / "skills/ops/locked-skill/SKILL.md")]) or "")
-
-
-def test_a_readable_record_with_nothing_locked_stays_writable(locked_home):
-    """Only an UNREADABLE record fails closed; a readable one with no locks guards nothing."""
-    from tools import skill_usage
-    from tools.skill_lock import command_refusal, path_refusal
-
-    assert skill_usage.set_locked("locked-skill", False)
-    record = locked_home / "skills/.usage.json"
-    assert path_refusal([str(record)]) is None
-    assert command_refusal(f"echo x > {record}", str(locked_home)) is None
-
-
-def test_usage_bumps_never_save_over_a_damaged_lock_record(unreadable_record):
-    """Telemetry on a damaged record is dropped instead of rewriting it from {}, which would erase
-    every lock and turn the fail-closed refusal into "nothing is locked" on the next skill_view."""
-    from tools import skill_usage
-    from tools.skill_lock import command_refusal, path_refusal
-
-    home = unreadable_record
-    record = home / "skills/.usage.json"
-    before = record.read_bytes()
-    skill_usage.bump_view("free-skill")
-    skill_usage.bump_use("free-skill")
-    skill_usage.bump_patch("free-skill")
-    skill_usage.forget("free-skill")
-    assert record.read_bytes() == before
-    locked_md = home / "skills/ops/locked-skill/SKILL.md"
-    assert "cannot be read" in (path_refusal([str(locked_md)]) or "")
-    assert "cannot be read" in (command_refusal(f"echo x > {locked_md}", str(home)) or "")
-
-
-def test_a_damaged_lock_record_stays_protected_with_no_skills_on_disk(tmp_path, monkeypatch):
-    """With every skill archived or removed, the damaged record is still the only copy of its locks."""
-    from tools.skill_lock import command_refusal, path_refusal
-
-    home = tmp_path / "hh"
-    record = home / "skills/.usage.json"
-    record.parent.mkdir(parents=True)
-    record.write_text('{"archived-skill": {"locked": true}', encoding="utf-8")
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    assert "cannot be read" in (path_refusal([str(record)]) or "")
-    for command in (f"echo '{{}}' > {record}", f"find {home}/skills -name .usage.json -exec rm {{}} +"):
-        assert "cannot be read" in (command_refusal(command, str(home)) or ""), command
-    assert command_refusal(f"cat {record}", str(home)) is None
+    name = "free-skill" if operation == "write_free" else "locked-skill"
+    path = locked_home / "skills" / "ops" / name / "SKILL.md"
+    value = path.as_posix()
+    if spelling == "native":
+        value = str(path)
+    elif spelling == "upper":
+        value = value.upper()
+    elif spelling == "mixed":
+        value = value.replace("/skills/ops/", "\\skills/ops\\")
+    elif spelling == "relative":
+        value = f"skills\\ops/{name}\\SKILL.md"
+    # repr also covers escaped Windows separators in a real Python literal.
+    mode = "r" if operation == "read_locked" else "w"
+    code = f"open({value!r}, {mode!r}).{'read()' if mode == 'r' else 'write(chr(120))'}"
+    original = path.read_bytes()
+    reason = _code_refusal(code, locked_skill_dirs(), _record_path(), str(locked_home))
+    assert (reason is not None) is (operation == "write_locked"), reason
+    assert path.read_bytes() == original

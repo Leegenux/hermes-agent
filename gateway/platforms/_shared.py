@@ -183,227 +183,53 @@ def profile_scoped() -> bool:
 # Marker prefix for values this bridge itself wrote into ``os.environ``. A CLI-started gateway
 # hands its environment to the restart child, so a bridged value outlives the YAML read that
 # produced it; without the marker the bridge would skip on the next start ("env is set") and the
-# edited YAML would never take effect (#109032's mirror image). The marker holds a digest, never
-# the value: bridged names include credential-bearing ones (``TELEGRAM_PROXY``) and allowlists the
-# subprocess scrub strips, and ownership only needs equality. The scrub also drops the markers
-# (``local_env_policy._is_hermes_internal_secret``); only a same-profile restart child gets them back. The prefix and digest live in the
-# stdlib-only ``gateway.bridged_env`` so the spawn path never imports ``gateway.platforms``.
+# edited YAML would never take effect (#109032's mirror image).
+BRIDGED_ENV_MARKER_PREFIX = "HERMES_BRIDGED_"
 
 
 def bridged_env_marker(name: str) -> str:
     return f"{BRIDGED_ENV_MARKER_PREFIX}{name}"
 
 
-def _is_bridge_leftover(name: str, marker_value: Optional[str]) -> bool:
-    return marker_value is not None and bridged_env_digest(os.getenv(name)) == marker_value
-
-
-# Set while ``refresh_live_gate_extra`` reloads the LAUNCH profile's own config: its bridged lists live
-# in ``os.environ``, so that load must refresh them even under the launch profile's bound scope.
-_LAUNCH_GATE_RELOAD: contextvars.ContextVar[bool] = contextvars.ContextVar("_LAUNCH_GATE_RELOAD", default=False)
-
-
-def _foreign_home_load() -> bool:
-    from agent.secret_scope import current_secret_scope_home
-    from hermes_constants import get_hermes_home_override, get_routing_process_hermes_home, hermes_home_key
-    own = hermes_home_key(get_routing_process_hermes_home())
-    return any(home and hermes_home_key(home) != own
-               for home in (get_hermes_home_override(), current_secret_scope_home()))
-
-
-def bridge_env_skipped() -> bool:
-    """True when this load must not touch the launch profile's ``os.environ`` bridge values.
-
-    A multiplexed secondary's scope (``profile_scoped``), and also any load for a home other than the
-    process's own: a HERMES_HOME override or a secret scope stamped with another home. Without the
-    second half a cross-home load with no bound secret scope would refresh or retract the launch
-    profile's allowlist with another profile's YAML. The default profile's own unscoped loads under
-    multiplex still bridge, as on main, and so does the live allowlist reload of the launch profile's
-    own config under its bound scope (``_LAUNCH_GATE_RELOAD``).
-    """
-    if _LAUNCH_GATE_RELOAD.get():
-        return _foreign_home_load()
-    return profile_scoped() or _foreign_home_load()
-
-
 def _supplied_by_operator(name: str) -> bool:
-    """True when ``name`` came from the launch profile's ``.env`` or an external secret source (vault,
-    1Password...): a deliberate value that wins (#109032).
+    """True when ``name`` came from the launch profile's ``.env``: a deliberate value that wins (#109032).
 
-    Either can hold exactly the value a previous bridge wrote (a proxy URL moved from YAML into the
-    vault), so value comparison alone cannot tell it from the bridge's own leftover — the one case it
-    must not clobber or retract.
+    A ``.env`` entry can hold exactly the value a previous bridge wrote, so value comparison alone
+    cannot tell it from the bridge's own leftover — this is the one case it must not clobber.
     """
     try:
-        from hermes_cli.env_loader import get_secret_source_values, has_nonblank_dotenv_value
+        from hermes_cli.env_loader import launch_dotenv_keys
     except ImportError:  # bridging must not fail because the loader is unavailable
         return False
-    from hermes_constants import get_routing_process_hermes_home
-    # The launch home's CURRENT source snapshot, never the lifetime all-homes name history
-    # (``source_supplied_names``): a mapping removed since, or another profile's vault, owns nothing here.
-    return has_nonblank_dotenv_value(name) or name in get_secret_source_values(get_routing_process_hermes_home())
+    return name in launch_dotenv_keys()
 
 
-@dataclass
-class _YamlEnvLoad:
-    seen: set[str] = field(default_factory=set)
-    failed: bool = False
-    # name -> (value, marker) before this load's first write: a load that raises restores them, so the
-    # adapter (last good lists) and the runner (process env) never check different policies.
-    prior: dict[str, tuple[Optional[str], Optional[str]]] = field(default_factory=dict)
-    undo: list[Callable[[], None]] = field(default_factory=list)  # ownership state kept outside the env
-    before: dict[str, str] = field(default_factory=dict)  # bridge markers present when the load began
-    in_layer: bool = False
-    committed: bool = False
-
-    def retract_leftovers(self) -> None:
-        """Drop unchanged bridge-owned values this load's YAML no longer sets. Their priors are
-        recorded first, so a later failure in the same load restores them with its writes."""
-        self.committed = True
-        if self.failed:
-            return
-        for name, digest in self.before.items():
-            marker = bridged_env_marker(name)
-            if (name not in self.seen and os.getenv(marker) == digest
-                    and _is_bridge_leftover(name, digest) and not _supplied_by_operator(name)):
-                self.prior.setdefault(name, (os.getenv(name), digest))
-                os.environ.pop(name, None)
-                os.environ.pop(marker, None)
-
-    def restore(self) -> None:
-        for name, values in self.prior.items():
-            for key, value in zip((name, bridged_env_marker(name)), values):
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
-        for undo in self.undo:
-            undo()
-
-
-# Loads are synchronous; copied contexts must not inherit another thread's partial seen-set.
-_YAML_ENV_LOAD = threading.local()
-
-
-def cancel_yaml_env_refresh() -> None:
-    """A swallowed discovery/hook failure is not evidence that settings were deleted."""
-    load = getattr(_YAML_ENV_LOAD, "current", None)
-    if load is not None:
-        load.failed = True
-
-
-def abort_yaml_env_refresh() -> None:
-    """Undo this load's bridged writes now: its caller caught a failure and continues on a fallback
-    config, so neither the writes nor a retraction of missing settings may be published."""
-    with _YAML_ENV_LOCK:
-        load = getattr(_YAML_ENV_LOAD, "current", None)
-        if load is not None:
-            load.restore()
-            load.prior.clear()
-            load.undo.clear()
-            load.failed = True
-
-
-@contextlib.contextmanager
-def yaml_env_transaction():
-    """One load's rollback scope: everything bridged or retracted inside it is restored if it raises.
-
-    ``load_gateway_config`` holds it across typed construction and env overrides, so a load that fails
-    after the YAML layer publishes nothing; the retraction itself happens at the YAML layer's end
-    (:func:`yaml_env_refresh`), before anything reads the env it cleans."""
-    if bridge_env_skipped():
-        yield
-        return
-    with _YAML_ENV_LOCK:
-        if getattr(_YAML_ENV_LOAD, "current", None) is not None:
-            yield  # A nested load participates in the outer load, never clears its partial writes.
-            return
-        load = _YamlEnvLoad(before={
-            key[len(BRIDGED_ENV_MARKER_PREFIX):]: value for key, value in os.environ.items()
-            if key.startswith(BRIDGED_ENV_MARKER_PREFIX) and key != BRIDGED_ENV_MARKER_PREFIX})
-        _YAML_ENV_LOAD.current = load
-        try:
-            try:
-                yield
-            except BaseException:
-                load.restore()
-                raise
-            if not load.committed:
-                load.retract_leftovers()
-        finally:
-            del _YAML_ENV_LOAD.current
-
-
-@contextlib.contextmanager
-def yaml_env_refresh():
-    """The YAML layer: retract only unchanged bridge-owned leftovers after one complete, successful
-    overlay, before the caller builds a config from the env (env overrides read the same names)."""
-    if bridge_env_skipped():
-        yield
-        return
-    with yaml_env_transaction(), _YAML_ENV_LOCK:
-        load = _YAML_ENV_LOAD.current
-        if load.in_layer or load.committed:
-            yield  # a nested or later layer: only the transaction's first layer decides retraction
-            return
-        load.in_layer = True
-        try:
-            yield
-            load.retract_leftovers()
-        finally:
-            load.in_layer = False
-
-
-def record_yaml_env_prior(name: str, undo: Callable[[], None]) -> None:
-    """Record *name* before a bridge writes it outside :func:`yaml_env_setter` (the allow-all grant),
-    so a load that raises restores it and runs *undo* to roll back that writer's ownership flag."""
-    with _YAML_ENV_LOCK:
-        load = getattr(_YAML_ENV_LOAD, "current", None)
-        if load is not None and name not in load.prior:
-            load.prior[name] = (os.getenv(name), os.getenv(bridged_env_marker(name)))
-            load.undo.append(undo)
-
-
-def yaml_env_setter(*, fallback: bool = False) -> Callable[[str, Any], None]:
+def yaml_env_setter() -> Callable[[str, Any], None]:
     """``set_env(name, value)`` for ``apply_yaml_config_fn`` hooks: writes ``os.environ[name]``
     unless the operator set that var themselves, and NEVER while a multiplexed secondary
-    profile's scope (or any other home's load, ``bridge_env_skipped``) is active — the gateway loads every secondary's config inside
+    profile's scope is active — the gateway loads every secondary's config inside
     ``_profile_runtime_scope``, so a write there would pin that profile's policy process-wide and the
     default profile's adapters would read it as their own (first-writer-wins poisoning, #80099).
     Hooks seed the same values into the returned ``extra`` so each profile's adapter reads its own.
     Lists are comma-joined; ``None`` is skipped.
 
-    Precedence: a value from ``.env`` or an external secret source wins (#109032); any other preset
-    value (the bridge's own leftover a restarted gateway inherits, or a launcher's process env) is
-    replaced by the explicit YAML key, since config.yaml wins for non-secret settings (#110295).
+    Precedence is per *value*, not just per name: a var whose current value is the one this bridge
+    wrote last time is the bridge's own leftover (a restarted gateway inherits it) and is refreshed
+    from YAML, while any other preset value is an operator's and wins.
     """
     skip = bridge_env_skipped()
 
     def set_env(name: str, value: Any) -> None:
         if value is None or skip:
             return
-        with _YAML_ENV_LOCK:
-            load = getattr(_YAML_ENV_LOAD, "current", None)
-            if load is not None:
-                if fallback and name in load.seen:
-                    return  # The plugin already resolved authored/managed precedence this load.
-                load.seen.add(name)
-            bridged = ",".join(str(v) for v in value) if isinstance(value, list) else str(value)
-            marker = bridged_env_marker(name)
-            current = os.getenv(name)
-            if current is not None and current.strip():
-                if _supplied_by_operator(name):
-                    return  # ``.env`` / a secret source: the operator's deliberate value (#109032)
-                if not _is_bridge_leftover(name, os.getenv(marker)):
-                    if current == bridged:
-                        return  # already the YAML value; never claim an unmarked export
-                    # An inherited process value (a launcher's env, an older gateway's unmarked write)
-                    # loses to an explicit config.yaml key: config.yaml wins for non-secret settings.
-                    logger.info("config.yaml sets %s; replacing the inherited environment value", name)
-            if load is not None:
-                load.prior.setdefault(name, (current, os.getenv(marker)))
-            os.environ[name] = bridged
-            os.environ[marker] = bridged_env_digest(bridged)
+        bridged = ",".join(str(v) for v in value) if isinstance(value, list) else str(value)
+        marker = bridged_env_marker(name)
+        current = os.getenv(name)
+        if current is not None and current.strip():
+            if current != os.getenv(marker) or _supplied_by_operator(name):
+                return  # the operator's value, not this bridge's leftover
+        os.environ[name] = bridged
+        os.environ[marker] = bridged
 
     return set_env
 

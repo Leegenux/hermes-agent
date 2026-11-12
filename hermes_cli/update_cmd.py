@@ -33,6 +33,7 @@ from hermes_cli import update_cmd_commit as _commit
 from hermes_cli import update_cmd_posix_pause as _posix_pause
 from hermes_cli.update_cmd_pause_gate import _checkout_move, _moves_for
 from hermes_cli import update_cmd_check as _check
+from hermes_cli import update_local_patches as _local_patches
 
 # Re-exports: every split-module name stays reachable (and monkeypatchable) as update_cmd.<name>.
 from hermes_cli.update_abort_recovery import (
@@ -741,6 +742,7 @@ def _resume_paused_gateways_at_exit(token: dict | None, request: dict | None) ->
 
 
 def _complete_source_update(request: dict | None) -> None:
+    _local_patches.complete_update(_m().PROJECT_ROOT)
     # Never "Update complete!" while this run's local patches sit unrestored in the stash (#122557).
     unrestored = _unrestored_autostash_notice()
     if request is None:
@@ -1821,6 +1823,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
     from hermes_cli.update_stage import publish_stage
     publish_stage("Downloading updates")  # a failed backup never stops the update
 
+    _local_patches.prepare_update(_m().PROJECT_ROOT)
     _windows_gateway_resume = _pause_gateways_for_update(opts)
     if _windows_gateway_resume:
         import atexit as _atexit

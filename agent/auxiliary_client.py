@@ -1575,7 +1575,8 @@ class _CodexCompletionsAdapter:
             tool_calls=tool_calls_raw or None,
         )
         choice = SimpleNamespace(index=0, message=message, finish_reason=finish_reason)
-        return SimpleNamespace(choices=[choice], model=model, usage=usage)
+        from agent.usage_observer import response_fields
+        return SimpleNamespace(choices=[choice], model=model, usage=usage, **response_fields(final))
 
 
 class _ChatShim:

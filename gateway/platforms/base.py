@@ -22,9 +22,9 @@ from hermes_dir_acl import make_user_dir, unusable_dir_remedy
 from gateway.platforms.base_log_safety import _log_safe_path, describe_proxy_error, env_proxy_for_redaction, safe_proxy_url_for_log, safe_url_for_log
 from gateway.platforms.base_image_sniff import _looks_like_image
 from gateway.platforms.base_media_flags import pad_inline_flags
-from gateway.platforms.base_kanban_media import _kanban_attachment_roots, _kanban_board_db_paths
-from gateway.runtime_footer import footer_onto_photo_caption, send_footer_unless_captioned
-from gateway.platforms.session_model import _SessionModelSettingsMixin
+from gateway.platforms.base_media_notes import media_failure_text, stage_media_failure_note
+from gateway.platforms.base_media_names import capped_document_name, safe_cache_extension
+
 from utils import normalize_proxy_url, unlink_files_older_than
 from agent.file_safety import is_project_env_basename
 from agent.i18n import t
@@ -183,17 +183,6 @@ def _reply_anchor_for_event(event) -> str | None:
     if platform == "feishu" and thread_id and getattr(event, "reply_to_message_id", None):
         return getattr(event, "reply_to_message_id", None)
     return getattr(event, "message_id", None)
-
-
-_MEDIA_KIND_KEYS = frozenset({"audio", "video", "file", "image"})
-
-
-def _media_failure_text(kind: str, file_name: str | None = None) -> str:
-    """User-facing "couldn't deliver" notice; ``file_name`` is the only name ever shown."""
-    kind_label = t(f"gateway.notify.media_kind.{kind}") if kind in _MEDIA_KIND_KEYS else kind
-    if file_name:
-        return t("gateway.notify.media_delivery_failed_with_name", kind=kind_label, file_name=file_name)
-    return t("gateway.notify.media_delivery_failed", kind=kind_label)
 
 
 def should_send_media_as_audio(platform, ext: str, is_voice: bool = False) -> bool:
@@ -617,7 +606,8 @@ def _write_cache_file(cache_dir: Path, prefix: str, ext: str, data: bytes) -> st
     platforms where POSIX mode bits are advisory (Windows): falls back to a
     plain write rather than failing the media write.
     """
-    filepath = cache_dir / f"{prefix}_{uuid.uuid4().hex[:12]}{ext}"
+    # ``ext`` is caller-supplied; safe_cache_extension keeps it a bare `.suffix`, so it cannot escape.
+    filepath = cache_dir / f"{prefix}_{uuid.uuid4().hex[:12]}{safe_cache_extension(ext)}"
     try:
         fd = os.open(str(filepath), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     except OSError:
@@ -1396,11 +1386,8 @@ def cache_document_from_bytes(data: bytes, filename: str) -> str:
     """Save raw document bytes to the cache as ``doc_{uuid12}_{original_name}`` and return
     the absolute path; raises ValueError if the sanitized path escapes the cache directory."""
     cache_dir = get_document_cache_dir()
-    # Sanitize: strip directory components, null bytes, and control characters
-    safe_name = (Path(filename).name if filename else "document").replace("\x00", "").strip()
-    if not safe_name or safe_name in {".", ".."}:
-        safe_name = "document"
-    filepath = cache_dir / f"doc_{uuid.uuid4().hex[:12]}_{safe_name}"
+    # One component, bounded length, openable on Windows; the whys live in base_media_names.
+    filepath = cache_dir / f"doc_{uuid.uuid4().hex[:12]}_{capped_document_name(filename)}"
     # Final safety check: ensure path stays inside cache dir
     if not filepath.resolve().is_relative_to(cache_dir.resolve()):
         raise ValueError(f"Path traversal rejected: {filename!r}")
@@ -1976,7 +1963,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     def format_tool_event(self, event: Any, *, mode: str = "all", preview_max_len: int = 40) -> Optional[str]:
         """Rendered chrome for a ToolCallChunk, or None to eat it (adapters without editing/rich
         text override to None). ``mode``: tool-progress mode ("all"/"new"/"verbose");
-        ``preview_max_len`` mirrors ``tool_preview_length`` (0 = no cap in verbose)."""
+        ``preview_max_len`` mirrors ``tool_preview_length`` (0 = no cap)."""
         from gateway.stream_events import ToolCallChunk
         if not isinstance(event, ToolCallChunk):
             return None
@@ -1990,9 +1977,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         if mode == "verbose":
             return t("gateway.progress.tool_preview", emoji=emoji, tool=tool, preview=event.preview)
         # "all" / "new": short capped preview (default 40; progress bubbles persist as messages).
-        cap = preview_max_len if preview_max_len > 0 else 40
+        # 0 = no cap, the documented meaning of tool_preview_length: 0 (never coerce it to 40).
         prepared = prepare_tool_preview(
-            event.tool_name, event.args, fallback=event.preview, max_len=cap)
+            event.tool_name, event.args, fallback=event.preview, max_len=preview_max_len)
         return t("gateway.progress.tool_preview", emoji=emoji, tool=tool, preview=self.format_tool_preview(prepared))
 
 
@@ -2947,7 +2934,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         logged but NEVER echoed into chat (host layout leak); only the caller's ``file_name`` is
         shown."""
         logger.warning("[%s] %s fallback: native %s send unavailable for %s", self.name, method, kind, path)
-        text = _media_failure_text(kind, file_name)
+        text = media_failure_text(kind, file_name)
         return await self.emit_media_warning(chat_id, text, caption=caption, reply_to=reply_to, metadata=metadata,
                                              shown_metadata=metadata)
 
@@ -3081,11 +3068,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         """
         ext = Path(media_path).suffix.lower()
         if is_voice or should_send_media_as_audio(self.platform, ext, is_voice=is_voice):
-            text = _media_failure_text("audio")
+            text = media_failure_text("audio")
         elif ext in _VIDEO_EXTS:
-            text = _media_failure_text("video")
+            text = media_failure_text("video")
         else:
-            text = _media_failure_text("file", os.path.basename(media_path))
+            text = media_failure_text("file", os.path.basename(media_path))
         try:
             notice = await self.emit_warning(chat_id, text, metadata=metadata)
             problem = None if notice is None or notice.success else notice.error
@@ -4076,8 +4063,37 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     async def _finalize_delivery_obligation(
         self, obligation_id: str, result: Any, event: MessageEvent,
         delivery_adapter: "BasePlatformAdapter") -> None:
-        """Settle a ledgered final from its send result (``base_delivery_ledger.finalize_final_obligation``)."""
-        await finalize_final_obligation(self, obligation_id, result, event, delivery_adapter)
+        """Mark the ledger row delivered/failed (best-effort). On ``send_path_degraded`` with a
+        replacement adapter live, trigger another redelivery sweep (the watcher's may have run
+        before this failure landed; atomic claiming keeps it idempotent). On any other rejection arm
+        the runner's timed redelivery, so the reply goes out once the flood penalty or the retry
+        backoff has passed instead of waiting for the next restart (#91653)."""
+        try:
+            from gateway.dead_targets import classify_dead_error
+            from gateway.delivery_ledger import is_reconnect_only, mark_delivered, mark_failed
+            if getattr(result, "success", False):
+                await asyncio.to_thread(mark_delivered, obligation_id)
+                return
+            error = str(getattr(result, "error", "") or "")
+            await asyncio.to_thread(mark_failed, obligation_id, error)
+            if is_reconnect_only(error):
+                redeliver = getattr(
+                    self.gateway_runner, "_redeliver_failed_obligations_for_platform", None)
+                live = self._final_delivery_adapter(event.source)
+                if live is not delivery_adapter and callable(redeliver):
+                    await redeliver(event.source.platform,
+                                    profile=getattr(delivery_adapter, "_owner_profile", None))
+                elif live is delivery_adapter:
+                    schedule = getattr(self.gateway_runner, "_schedule_send_path_recovery", None)
+                    if callable(schedule):
+                        schedule(delivery_adapter, reason="failed-finalized")
+            elif classify_dead_error(error) is None:  # a dead chat is never retried: no timer to wake
+                schedule = getattr(self.gateway_runner, "_schedule_flood_redelivery", None)
+                if callable(schedule):
+                    schedule(event.source.platform,
+                             profile=getattr(delivery_adapter, "_owner_profile", None))
+        except Exception:
+            logger.debug("delivery ledger update failed", exc_info=True)
 
     async def _deliver_media_attachments(
         self, event: MessageEvent, media_files: list, local_files: list, *,
@@ -4113,6 +4129,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             if not result.success:
                 logger.warning("[%s] Failed to send %s (%s): %s", self.name,
                                "media" if media_tag else "local file", ext, result.error)
+                stage_media_failure_note(self, event, path, result)
                 if not (isinstance(result.raw_response, dict) and result.raw_response.get("failure_notice_sent")):
                     await self._notify_media_delivery_failure(chat_id, path, is_voice=is_voice, metadata=metadata)
             return result
@@ -4141,11 +4158,16 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 chat_id=event.source.chat_id, images=images, metadata=metadata, human_delay=human_delay)
         except Exception as batch_err:
             logger.warning("[%s] Error batching images: %s", self.name, batch_err, exc_info=True)
-            result = SendResult(success=False, error=str(batch_err))
-        if result is not None and not result.success:
-            logger.warning("[%s] %d image(s) not delivered: %s", self.name, len(images), result.error)
-        record_delivery(result)  # a footer the captioned photo lost goes out on its own (#74547):
-        await send_footer_unless_captioned(self, event.source.chat_id, images, result, metadata, record_delivery)
+            record_delivery(SendResult(success=False, error=str(batch_err)))
+            return
+        record_delivery(result)
+        if not getattr(result, "success", False):
+            from urllib.request import url2pathname
+            paths = [(url2pathname(u[7:]) if u.startswith("file://") else u) for u, _alt in images]
+            for path in paths:
+                stage_media_failure_note(self, event, path, result)
+            await self._notify_media_delivery_failure(
+                event.source.chat_id, paths[0] if paths else "", metadata=metadata)
 
     async def send_final_ledgered(
         self, event: MessageEvent, session_key: str, text_content: str, metadata: dict[str, Any], *,

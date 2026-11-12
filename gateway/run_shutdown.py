@@ -17,7 +17,6 @@ import sys
 import threading
 import time
 from contextlib import contextmanager, nullcontext, suppress
-from contextvars import Context
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -28,6 +27,7 @@ from gateway.restart import (
     effective_stop_drain_timeout, effective_stop_watchdog_delay, resolve_cron_drain_budget
 )
 from gateway.run_common import _UNSET
+from gateway.run_restart_control import GatewayRestartControlMixin
 from gateway.run_runtime import interrupt_side_agents, managed_turn_count, stop_managed_turns
 from gateway.session_runtime_workers import uncounted_runtime_work_units, wedged_managed_turn_count
 from gateway.run_shutdown_home_notice import (
@@ -176,17 +176,7 @@ def _effective_watchdog_leash(runner: object) -> float:
     return effective_stop_watchdog_delay(runner, resolve_shutdown_watchdog_delay(effective_stop_drain_timeout(runner)))
 
 
-def _active_async_delegation_count() -> int:
-    """Process-local async delegations that a graceful restart must not amputate. A module
-    function, not a mixin method: every stop-path double gets it without a stub."""
-    try:
-        from tools.async_delegation import active_count
-        return active_count()
-    except Exception:  # health: allow BLE001 -- a count probe on the stop path must never raise
-        return 0
-
-
-class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixin):
+class GatewayShutdownMixin(GatewayRestartControlMixin, GatewaySessionEndMixin):
     """Stop/drain/restart, scale-to-zero and active-work accounting methods for GatewayRunner."""
 
     @dataclasses.dataclass
@@ -854,6 +844,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         cron_deadline = started + (timeout if cron_timeout is None else cron_timeout)
 
         def _still_draining() -> bool:
+            if getattr(self, "_restart_force", False):
+                return False
             now = loop.time()
             agents, cron, api, deferred, delegations = self._drain_work_counts()
             # A killed background delegation is a permanent loss of its result (recovered next boot only as
@@ -1599,14 +1591,72 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         return units
 
     async def _await_active_work_before_restart(self) -> bool:
-        """Serve normally until idle; True when idle, False when a forced restart cut the wait."""
-        from gateway.restart_when_idle import await_idle
-        return await await_idle(self)
+        """Wait for in-flight work before ``stop()`` so the requesting turn isn't force-interrupted.
 
-    def request_restart(self, *, detached: bool = False, via_service: bool = False) -> bool:
-        """Restart when idle: admission stays open until ``stop()`` begins (gateway/restart_when_idle.py)."""
-        from gateway.restart_when_idle import request_restart
-        return request_restart(self, detached=detached, via_service=via_service)
+        Wedged turns are excluded (restart is their remedy). True when drained to zero, False when the
+        cap elapsed or only wedged work remains (caller proceeds to ``stop()``).
+        """
+        active = self._active_work_count()
+        if active <= 0:
+            return True
+        if self._awaitable_work_count() <= 0:
+            logger.warning(
+                "Restart requested with %d active work unit(s), none awaitable "
+                "(%d wedged past the inactivity timeout, %d in restart-safe external cron "
+                "workers that outlive this process); skipping the after-turn wait and "
+                "proceeding to stop()/drain", active,
+                self._wedged_agent_count(), self._restart_safe_cron_count(),
+            )
+            return False
+        timeout = float(getattr(self, "_restart_after_turn_timeout", 0.0) or 0.0)
+        if timeout <= 0:
+            logger.info(
+                "Restart requested with %d active work unit(s); "
+                "restart_after_turn_timeout=0 — entering stop()/drain immediately", active,
+            )
+            return False
+        logger.info(
+            "Restart requested with %d active work unit(s); "
+            "deferring stop() until they finish (cap=%.0fs) so in-flight "
+            "turns are not amputated (#77184)", active, timeout,
+        )
+        self._scale_to_zero_status("draining", "restart wait: status mark failed")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        last_status_at = 0.0
+        while self._awaitable_work_count() > 0:
+            if getattr(self, "_restart_force", False):
+                return False
+            now = loop.time()
+            if now >= deadline:
+                logger.warning(
+                    "Restart after-turn wait timed out after %.0fs with %d "
+                    "still active; proceeding to stop()/drain which may "
+                    "interrupt remaining work (#77184)", timeout, self._active_work_count(),
+                )
+                return False
+            if (now - last_status_at) >= 30.0:
+                logger.info(
+                    "Restart deferred: waiting on %d active work unit(s) "
+                    "(%d wedged and excluded, %d restart-safe and excluded; "
+                    "%.0fs remaining before force drain): %s",
+                    self._awaitable_work_count(), self._wedged_agent_count(),
+                    self._restart_safe_cron_count(), deadline - now,
+                    self._describe_active_work(),
+                )
+                self._scale_to_zero_status("draining", "restart wait: status mark failed")
+                last_status_at = now
+            await asyncio.sleep(0.1)
+        if self._active_work_count() > 0:
+            logger.warning(
+                "Restart deferred wait: %d excluded work unit(s) remain "
+                "(%d wedged, %d restart-safe external cron); proceeding to stop()/drain",
+                self._active_work_count(), self._wedged_agent_count(),
+                self._restart_safe_cron_count(),
+            )
+            return False
+        logger.info("Restart deferred wait complete — active work drained; proceeding to stop()")
+        return True
 
     def _start_systemd_watchdog(self) -> bool:
         """Start sd_notify only after a configured gateway is truly running."""
@@ -1778,7 +1828,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         _cron_timeout = resolve_cron_drain_budget(
             timeout, _cron_drain_cfg, watchdog_delay=_cron_leash, elapsed=ctx.elapsed(),
         )
-        if (_cron_at_start or _api_at_start or _deleg_at_start) and _cron_timeout > timeout:
+        if getattr(self, "_restart_force", False):
+            _cron_timeout = 0.0
+        if (_cron_at_start or _api_at_start) and _cron_timeout > timeout:
             logger.info(
                 "Shutdown drain: %d in-flight cron job(s), %d api_server run(s), %d background delegation(s) "
                 "— waiting up to %.0fs for them (cron_drain_timeout=%.0fs, restart_drain_timeout=%.0fs)",
@@ -2109,7 +2161,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         with disarm_after_teardown(_watchdog_done, getattr(self, "_shutdown_event", None), owner=self):
             await GatewayRunner._stop_begin_teardown(self, ctx)
             timeout = effective_stop_drain_timeout(self)
-            if timeout < self._restart_drain_timeout:
+            if timeout < self._restart_drain_timeout and not getattr(self, "_restart_force", False):
                 logger.warning(
                     "Shutdown drain capped to %.0fs (configured %.0fs) to fit the live launchd exit "
                     "timeout of %.0fs — launchd SIGKILLs past it",
@@ -2119,7 +2171,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             if ctx.timed_out:
                 await GatewayRunner._stop_interrupt_remaining_work(self, ctx)
             from gateway.run_runtime import settle_gateway_runtime  # within what the leash has left
-            await settle_gateway_runtime(self, _effective_watchdog_leash(self) - ctx.elapsed(), GatewayRunner._shutdown_interrupt_reason(self))
+            settle_budget = 0.0 if getattr(self, "_restart_force", False) else _effective_watchdog_leash(self) - ctx.elapsed()
+            await settle_gateway_runtime(self, settle_budget, GatewayRunner._shutdown_interrupt_reason(self))
             await GatewayRunner._stop_finalize_agents_and_adapters(self, ctx)
             await GatewayRunner._stop_release_runtime_state(self, ctx)
             GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
