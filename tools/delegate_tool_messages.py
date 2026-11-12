@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -24,6 +25,8 @@ import uuid
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 _MESSAGE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _LEDGER_CAP = 1024
@@ -184,6 +187,39 @@ def mark_message_delivered(message_id: str) -> None:
     """Called by the loop/continuation only after the message became a user turn."""
     if message_id:
         _mark_entry(str(message_id), state="delivered", delivery="conversation")
+
+
+def mark_message_delivered_if_recorded(message_id: str, db: Any, session_ids: Any) -> bool:
+    """Promote to ``delivered`` only after the exact message is a stored user row.
+
+    A cold continuation runs ``run_conversation`` in a worker; the user row is
+    materialized inside that turn. Stamping at the call boundary would claim
+    delivery even when the turn fails before writing anything. This check is the
+    honest boundary: no row, no ``delivered``. Database errors are swallowed and
+    leave the entry at ``accepted`` (admission already happened).
+    """
+    mid = str(message_id or "")
+    if not mid or db is None:
+        return False
+    marker = f"[agent message {mid}]"
+    if isinstance(session_ids, str):
+        session_ids = [session_ids]
+    seen = set()
+    for sid in session_ids or ():
+        if not isinstance(sid, str) or not sid or sid in seen:
+            continue
+        seen.add(sid)
+        try:
+            rows = db.get_messages_as_conversation(sid)
+        except Exception:
+            logger.debug("message delivery transcript lookup failed for %s", sid, exc_info=True)
+            continue
+        for row in rows or ():
+            if (isinstance(row, dict) and row.get("role") == "user"
+                    and marker in str(row.get("content") or "")):
+                mark_message_delivered(mid)
+                return True
+    return False
 
 
 # ── Inbox (busy target) ─────────────────────────────────────────────────────
@@ -379,8 +415,10 @@ def _fingerprint(sender_id: str, target_id: str, content: str) -> str:
     return hashlib.sha256(f"{sender_id}\0{target_id}\0{content}".encode()).hexdigest()
 
 
-def _reserve(message_id: str, fingerprint: str, sender: dict[str, Any],
-             target: dict[str, Any]) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+def _reserve(
+    message_id: str, fingerprint: str, sender: dict[str, Any], target: dict[str, Any],
+    *, content: str = "", target_input: str = "",
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     """``(entry, existing)``; existing is returned for an idempotent duplicate or
     a conflict. The first caller owns the entry."""
     with _LEDGER_LOCK:
@@ -394,6 +432,8 @@ def _reserve(message_id: str, fingerprint: str, sender: dict[str, Any],
             "fingerprint": fingerprint,
             "sender": sender,
             "recipient": _target_public(target),
+            "content": content,
+            "target_input": target_input,
             "state": "pending",
             "delivery": None,
             "reason": None,
@@ -406,6 +446,40 @@ def _reserve(message_id: str, fingerprint: str, sender: dict[str, Any],
         while len(_LEDGER) > _LEDGER_CAP:
             _LEDGER.popitem(last=False)
         return entry, None
+
+
+def _duplicate_for_sender(message_id: str, sender_id: str, target_input: str,
+                          content: str) -> Optional[dict[str, Any]]:
+    """Replay a duplicate id for its original sender before target resolution.
+
+    A retry must keep working after its target leaves the live/recent registry.
+    Only the original sender can replay; a different sender still goes through
+    normal target authorization (and then the conflict check), so this does not
+    turn the ledger into a cross-tree existence oracle.
+    """
+    with _LEDGER_LOCK:
+        entry = _LEDGER.get(message_id)
+        if entry is None or str((entry.get("sender") or {}).get("id") or "") != sender_id:
+            return None
+        if entry.get("target_input") != target_input or entry.get("content") != content:
+            return {"conflict": True, "entry": entry}
+        done = entry.get("done")
+        pending = entry.get("state") == "pending"
+    if pending and done is not None:
+        done.wait(5.0)
+    return {"conflict": False, "entry": entry}
+
+
+def _existing_response(message_id: str, existing: dict[str, Any]) -> dict[str, Any]:
+    if existing.get("conflict"):
+        return {"message_id": message_id, "state": "rejected", "accepted": False,
+                "reason": "message_id_conflict",
+                "error": "message_id already belongs to a different sender, recipient, or body"}
+    prior = existing["entry"]
+    done = prior.get("done")
+    if done is not None and prior.get("state") == "pending":
+        done.wait(5.0)
+    return _entry_public(prior)
 
 
 def _reject(entry: Optional[dict[str, Any]], reason: str, error: Optional[str] = None) -> dict[str, Any]:
@@ -520,7 +594,11 @@ def send_agent_message(sender_agent: Any, target: Optional[str], message: Option
     sender = sender_identity(sender_agent)
     if not sender.get("id"):
         return _reject(None, "missing_sender")
-    target_info, why = _resolve_target(sender_agent, str(target or ""))
+    target_text = str(target or "").strip()
+    duplicate = _duplicate_for_sender(mid, str(sender["id"]), target_text, text)
+    if duplicate is not None:
+        return _existing_response(mid, duplicate)
+    target_info, why = _resolve_target(sender_agent, target_text)
     if target_info is None:
         return _reject(None, why or "invalid_target")
     allowed, why = _authorized(sender_agent, target_info)
@@ -528,19 +606,10 @@ def send_agent_message(sender_agent: Any, target: Optional[str], message: Option
         return _reject(None, why or "unauthorized")
 
     fp = _fingerprint(str(sender["id"]), str(target_info["id"]), text)
-    entry, existing = _reserve(mid, fp, sender, target_info)
+    entry, existing = _reserve(mid, fp, sender, target_info, content=text, target_input=target_text)
     if existing is not None:
-        if existing.get("conflict"):
-            return {"message_id": mid, "state": "rejected", "accepted": False,
-                    "reason": "message_id_conflict",
-                    "error": "message_id already belongs to a different sender, recipient, or body"}
-        prior = existing["entry"]
-        done = prior.get("done")
-        if done is not None and prior.get("state") == "pending":
-            done.wait(5.0)
-        return _entry_public(prior)
+        return _existing_response(mid, existing)
 
-    entry["content"] = text
     try:
         if target_info["kind"] == "root":
             return _send_to_root(entry, target_info)

@@ -1012,16 +1012,25 @@ class _ChildRun:
             from agent.delegation_context import delegated_child_context
             from tools.delegate_tool_routes import child_profile_scope
             # A cold continuation carrying a same-tree message becomes delivered
-            # only when its user turn actually enters the child conversation.
+            # only after its user row is actually stored, never at call entry.
             _msg_meta = getattr(child, "_delegate_message_meta", None)
-            if isinstance(_msg_meta, dict) and _msg_meta.get("message_id"):
-                from tools.delegate_tool_messages import mark_message_delivered
-                mark_message_delivered(str(_msg_meta["message_id"]))
-            # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
-            with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
-                return child.run_conversation(
-                    user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
-                )
+            _initial_sid = getattr(child, "session_id", None)
+            try:
+                # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
+                with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
+                    return child.run_conversation(
+                        user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
+                    )
+            finally:
+                if isinstance(_msg_meta, dict) and _msg_meta.get("message_id"):
+                    try:
+                        from tools.delegate_tool_messages import mark_message_delivered_if_recorded
+                        mark_message_delivered_if_recorded(
+                            str(_msg_meta["message_id"]), getattr(child, "_session_db", None),
+                            [getattr(child, "session_id", None), _initial_sid],
+                        )
+                    except Exception:
+                        logger.debug("cold message delivery verification failed", exc_info=True)
 
         future = executor.submit(contextvars.copy_context().run, _run_with_thread_capture)
         # One wait covers both ways out: the worker finishing, or the heartbeat's stale verdict.

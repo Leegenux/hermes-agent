@@ -1626,9 +1626,14 @@ def _verdict_action(agent, s: _LoopState, verdict) -> str:
     if verdict.action != "break":
         return verdict.action
     with suppress(Exception):
-        from tools.delegate_tool_messages import reopen_finished_turn_for_inbox
+        from tools.delegate_tool_messages import reopen_finished_turn_for_inbox, reject_undelivered_inbox
         if reopen_finished_turn_for_inbox(agent, s.messages):
             return "continue"
+        # The reopen budget is exhausted (or the run is interrupted): the turn
+        # is over, so anything still queued can no longer be processed. Refuse
+        # it explicitly rather than leaving a false ``accepted`` behind.
+        if getattr(agent, "_delegate_inbox", None):
+            reject_undelivered_inbox(agent, "target_finished_before_delivery")
     return "break"
 
 

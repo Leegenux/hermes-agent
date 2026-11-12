@@ -68,9 +68,16 @@ def _drain_completions():
 
 
 @pytest.fixture(autouse=True)
-def _clean_state():
+def _clean_state(tmp_path, monkeypatch):
     from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock, _recent_subagents
     from tools.delegate_tool_messages import reset_message_state
+
+    # Every test (and every background dispatch it leaves behind) must use its
+    # own database file. The session-wide conftest points the default at a
+    # shared per-test home; a late worker from the previous test can then
+    # create/lock the next test's file at the wrong moment on Windows.
+    import hermes_state
+    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", tmp_path / "state.db")
 
     _drain_completions()
     with _active_subagents_lock:
@@ -92,6 +99,8 @@ class _ScriptedChild:
         self.script = script
         self.builds = []
         self.turns = []
+        self.before_persist = None
+        self.finished = threading.Event()
 
     def factory(self, **kw):
         child = MagicMock()
@@ -108,15 +117,21 @@ class _ScriptedChild:
         child.get_activity_summary.return_value = {"api_call_count": 1, "current_tool": None, "last_activity_ts": 0}
         db = kw["session_db"]
         child._script_db = db
+        child._session_db = db
 
         def run_conversation(user_message, conversation_history=None, **_):
             self.turns.append({"session_id": child.session_id, "message": user_message,
                                "history": conversation_history})
-            db.create_session(child.session_id, "subagent", parent_session_id=kw.get("parent_session_id"))
-            db.append_message(child.session_id, "user", user_message)
-            reply = self.script(child, user_message) or "done"
-            db.append_message(child.session_id, "assistant", reply)
-            return {"final_response": reply, "completed": True, "api_calls": 1}
+            try:
+                if self.before_persist is not None:
+                    self.before_persist(child, user_message)
+                db.create_session(child.session_id, "subagent", parent_session_id=kw.get("parent_session_id"))
+                db.append_message(child.session_id, "user", user_message)
+                reply = self.script(child, user_message) or "done"
+                db.append_message(child.session_id, "assistant", reply)
+                return {"final_response": reply, "completed": True, "api_calls": 1}
+            finally:
+                self.finished.set()
 
         child.run_conversation.side_effect = run_conversation
         self.builds.append(dict(kw, child=child))
@@ -315,6 +330,27 @@ def test_turn_end_hook_delivers_an_inbox_message_that_lost_the_step_race():
     assert reopen_finished_turn_for_inbox(child, messages) is False  # empty inbox
 
 
+def test_turn_end_after_the_reopen_budget_rejects_the_pending_message():
+    """The fourth reopen is the bound; a fifth pending message is not silently
+    left ``accepted`` while the turn is over."""
+    from agent.conversation_loop import _verdict_action
+    from tools.agent_messaging_tool import agent_message
+    from tools.delegate_tool_messages import message_status
+
+    root = _parent("root-a")
+    sender = _live_child(root, "sa-0-a")
+    child = _live_child(root, "sa-0-b")
+    sent = json.loads(agent_message(target="sa-0-b", message="over budget", message_id="msg-reopen-5",
+                                    parent_agent=sender))
+    assert sent["state"] == "accepted", sent
+    child._delegate_inbox_reopens = 4
+    verdict = SimpleNamespace(action="break")
+    loop_state = SimpleNamespace(messages=[{"role": "assistant", "content": "final"}])
+    assert _verdict_action(child, loop_state, verdict) == "break"
+    assert message_status("msg-reopen-5")["state"] == "rejected"
+    assert message_status("msg-reopen-5")["reason"] == "target_finished_before_delivery"
+
+
 def test_self_unknown_unrelated_tree_and_cross_profile_are_rejected():
     from tools.agent_messaging_tool import agent_message
     from tools.delegate_tool_registry import _register_subagent
@@ -348,6 +384,26 @@ def test_duplicate_message_id_is_idempotent_but_a_conflict_is_rejected():
     assert first["message_id"] == again["message_id"] == "msg-dup-1"
     assert len(target._delegate_inbox) == 1
     assert conflict["state"] == "rejected" and conflict["reason"] == "message_id_conflict"
+
+
+def test_duplicate_id_replays_recorded_state_after_the_target_leaves_the_registry():
+    """Idempotency is a ledger property, not a target-resolution property."""
+    from tools.agent_messaging_tool import agent_message
+    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock, _recent_subagents
+
+    root = _parent("root-a")
+    sender = _live_child(root, "sa-0-a")
+    _live_child(root, "sa-0-b")
+    first = json.loads(agent_message(target="sa-0-b", message="one", message_id="msg-dup-gone-1",
+                                     parent_agent=sender))
+    assert first["state"] == "accepted", first
+    with _active_subagents_lock:
+        _active_subagents.pop("sa-0-b", None)
+        _recent_subagents.pop("sa-0-b", None)
+    again = json.loads(agent_message(target="sa-0-b", message="one", message_id="msg-dup-gone-1",
+                                     parent_agent=sender))
+    assert again["state"] == "accepted", again
+    assert again["message_id"] == "msg-dup-gone-1"
 
 
 def test_accepted_is_not_delivered_until_the_target_consumes_it():
@@ -444,15 +500,131 @@ def test_stopped_sibling_receives_the_message_through_true_continuation():
         _completion(a_deleg)
         wait_until(lambda: sent.get("state") == "accepted", what="cold send accepted")
         wait_until(lambda: len(b_model.builds) >= 2, what="continued B build")
-        continued = b_model.builds[1]["child"]
-        wait_until(lambda: continued.run_conversation.called, what="continued B run")
+        from tools.delegate_tool_messages import message_status
+        wait_until(lambda: message_status("msg-cold-stop-1")["state"] == "delivered",
+                   what="continued B delivery")
     assert sent["state"] == "accepted", sent
-    from tools.delegate_tool_messages import message_status
     assert message_status("msg-cold-stop-1")["state"] == "delivered"
     stored = root._session_db.get_messages_as_conversation(b_sess)
     assert any("wake for round two" in str(m.get("content")) and a_sid in str(m.get("content"))
                for m in stored)
     assert b_model.builds[1]["session_id"] == b_sess
+    continued_history = b_model.turns[1]["history"] or []
+    assert any("first task" in str(m.get("content")) for m in continued_history)
+    assert any("B first round" in str(m.get("content")) for m in continued_history)
+
+
+def test_cold_message_stays_accepted_until_the_child_turn_persists_it(tmp_path):
+    """The ledger must not claim delivery before the user row exists.
+
+    The continuation is gated inside ``run_conversation`` before its first
+    persistent write, so this is deterministic: old code stamped ``delivered``
+    at the call boundary and fails here even though nothing was materialized.
+    """
+    from tools.agent_messaging_tool import agent_message
+    from tools.delegate_tool_messages import message_status
+
+    root = _parent("root-a", db=SessionDB(db_path=tmp_path / "state.db"))
+    entered, release = threading.Event(), threading.Event()
+
+    def b_first(child, user_message):
+        return "B first round"
+
+    b_sid, b_deleg, b_model = _spawn(root, "first task", b_first)
+    _completion(b_deleg)
+    b_sess = b_model.builds[0]["child"].session_id
+
+    def hold_before_persist(child, user_message):
+        entered.set()
+        if not release.wait(10):
+            raise AssertionError("test never released the gated child")
+
+    b_model.before_persist = hold_before_persist
+    sent = {}
+
+    def a_script(child, user_message):
+        sent.update(json.loads(agent_message(target=b_sid, message="materialize me",
+                                             message_id="msg-gate-1", parent_agent=child)))
+        return "A sent"
+
+    a_model = _ScriptedChild(lambda child, user_message: "A base")
+    a_model.script = a_script
+
+    def factory(**kw):
+        if kw.get("session_id") == b_sess:
+            return b_model.factory(**kw)
+        return a_model.factory(**kw)
+
+    from tools.delegate_tool import delegate_task
+    a_sid = None
+    try:
+        with patch("run_agent.AIAgent", side_effect=factory):
+            a_out = json.loads(delegate_task(tasks=[{"goal": f"wake {b_sid}"}], background=True,
+                                             parent_agent=root))
+            a_sid = a_out["subagent_ids"][0]
+            _completion(a_out["delegation_id"])
+            wait_until(lambda: entered.is_set(), what="gated continuation entered")
+            assert sent.get("state") == "accepted", sent
+            assert message_status("msg-gate-1")["state"] == "accepted"
+            assert not any("materialize me" in str(m.get("content"))
+                           for m in root._session_db.get_messages_as_conversation(b_sess))
+    finally:
+        release.set()
+
+    wait_until(lambda: message_status("msg-gate-1")["state"] == "delivered",
+               what="gated message delivered")
+    stored = root._session_db.get_messages_as_conversation(b_sess)
+    assert any("materialize me" in str(m.get("content")) and a_sid in str(m.get("content"))
+               for m in stored)
+
+
+def test_cold_message_is_not_delivered_when_the_child_fails_before_persisting(tmp_path):
+    from tools.agent_messaging_tool import agent_message
+    from tools.delegate_tool_messages import message_status
+
+    root = _parent("root-a", db=SessionDB(db_path=tmp_path / "state.db"))
+    entered = threading.Event()
+
+    def b_first(child, user_message):
+        return "B first round"
+
+    b_sid, b_deleg, b_model = _spawn(root, "first task", b_first)
+    _completion(b_deleg)
+    b_sess = b_model.builds[0]["child"].session_id
+    b_model.finished.clear()
+
+    def fail_before_persist(child, user_message):
+        entered.set()
+        raise RuntimeError("provider unavailable before persistence")
+
+    b_model.before_persist = fail_before_persist
+    sent = {}
+
+    def a_script(child, user_message):
+        sent.update(json.loads(agent_message(target=b_sid, message="do not claim me",
+                                             message_id="msg-fail-1", parent_agent=child)))
+        return "A sent"
+
+    a_model = _ScriptedChild(lambda child, user_message: "A base")
+    a_model.script = a_script
+
+    def factory(**kw):
+        if kw.get("session_id") == b_sess:
+            return b_model.factory(**kw)
+        return a_model.factory(**kw)
+
+    from tools.delegate_tool import delegate_task
+    with patch("run_agent.AIAgent", side_effect=factory):
+        a_out = json.loads(delegate_task(tasks=[{"goal": f"wake {b_sid}"}], background=True,
+                                         parent_agent=root))
+        _completion(a_out["delegation_id"])
+        wait_until(lambda: entered.is_set(), what="failing continuation entered")
+        wait_until(lambda: b_model.finished.is_set(), what="failing continuation finished")
+
+    assert sent.get("state") == "accepted", sent
+    assert message_status("msg-fail-1")["state"] == "accepted"
+    assert not any("do not claim me" in str(m.get("content"))
+                   for m in root._session_db.get_messages_as_conversation(b_sess))
 
 
 def test_two_busy_sends_are_both_accepted_and_two_cold_sends_claim_one_continuation():
