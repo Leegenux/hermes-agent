@@ -622,7 +622,11 @@ def test_cold_message_is_not_delivered_when_the_child_fails_before_persisting(tm
         wait_until(lambda: b_model.finished.is_set(), what="failing continuation finished")
 
     assert sent.get("state") == "accepted", sent
-    assert message_status("msg-fail-1")["state"] == "accepted"
+    # Stage 4 honesty: the run ended before any user row existed. This is a provable
+    # no-effect outcome, so the ledger rejects it instead of leaving a stale accepted.
+    wait_until(lambda: message_status("msg-fail-1")["state"] == "rejected",
+               what="terminal rejection after the pre-persistence failure")
+    assert message_status("msg-fail-1")["reason"] == "continuation_failed_before_delivery"
     assert not any("do not claim me" in str(m.get("content"))
                    for m in root._session_db.get_messages_as_conversation(b_sess))
 

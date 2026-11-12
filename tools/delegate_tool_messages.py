@@ -14,7 +14,6 @@ message is materialized into the target's conversation.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -26,6 +25,8 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Optional
 
+from tools import delegate_tool_collab as collab
+
 logger = logging.getLogger(__name__)
 
 _MESSAGE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
@@ -33,6 +34,8 @@ _LEDGER_CAP = 1024
 _INBOX_ATTR = "_delegate_inbox"
 _INBOX_LOCK_ATTR = "_delegate_inbox_lock"
 _REOPEN_ATTR = "_delegate_inbox_reopens"
+_DELIVERED_IDS_ATTR = "_delegate_delivered_ids"
+_COLLAB_ROUND_ATTR = "_delegate_collab_round"
 _MAX_REOPENS = 4
 
 _LEDGER_LOCK = threading.RLock()
@@ -136,25 +139,60 @@ def sender_identity(agent: Any) -> dict[str, Optional[str]]:
     return {"id": None, "session_id": None, "name": None, "kind": None}
 
 
-def _target_public(info: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "id": info.get("id"),
-        "session_id": info.get("session_id"),
-        "kind": info.get("kind"),
-    }
-
-
 def _entry_public(entry: dict[str, Any]) -> dict[str, Any]:
+    state = entry.get("state")
     return {
         "message_id": entry.get("message_id"),
-        "state": entry.get("state"),
-        "accepted": entry.get("state") in ("accepted", "delivered"),
+        "state": state,
+        "accepted": state in ("accepted", "delivered", "processed"),
+        "delivered": state in ("delivered", "processed") or bool(entry.get("delivered_at")),
+        "processed": state == "processed",
+        "needs_review": state == "needs_review",
         "delivery": entry.get("delivery"),
         "reason": entry.get("reason"),
         "sender": entry.get("sender"),
         "recipient": entry.get("recipient"),
         "error": entry.get("error"),
+        "round": entry.get("round"),
+        "tree_id": entry.get("tree_id"),
     }
+
+
+def _mirror(entry: dict[str, Any]) -> dict[str, Any]:
+    """Keep a bounded process-local copy for the synchronous ``message_status`` API.
+    The durable row remains authoritative for admission and every transition."""
+    with _LEDGER_LOCK:
+        _LEDGER[str(entry["message_id"])] = dict(entry)
+        while len(_LEDGER) > _LEDGER_CAP:
+            _LEDGER.popitem(last=False)
+    return entry
+
+
+def _mirror_row(row: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    if not row:
+        return None
+    entry = {
+        "message_id": row.get("message_id"),
+        "state": row.get("state"),
+        "delivery": row.get("delivery"),
+        "reason": row.get("reason"),
+        "error": row.get("error"),
+        "round": row.get("round"),
+        "tree_id": row.get("tree_id"),
+        "delivered_at": row.get("delivered_at"),
+        "processed_at": row.get("processed_at"),
+        "sender": {"id": row.get("sender_id"), "session_id": row.get("sender_session_id"),
+                   "name": row.get("sender_id"), "kind": "subagent" if row.get("sender_id") != "lead" else "root"},
+        "recipient": {"id": row.get("recipient_id"), "session_id": row.get("recipient_session_id"),
+                      "kind": "subagent"},
+        "content": "",
+        "target_input": row.get("target_input"),
+    }
+    return _mirror(entry)
+
+
+def _store_path(agent: Any) -> Optional[str]:
+    return collab.db_path_for(agent)
 
 
 def message_status(message_id: str) -> dict[str, Any]:
@@ -171,7 +209,7 @@ def _mark_entry(message_id: str, *, state: str, delivery: Optional[str] = None,
         entry = _LEDGER.get(message_id)
         if entry is None:
             return
-        if entry.get("state") == "delivered" and state != "delivered":
+        if entry.get("state") == "processed" and state != "processed":
             return
         entry["state"] = state
         entry["delivery"] = delivery if delivery is not None else entry.get("delivery")
@@ -183,13 +221,21 @@ def _mark_entry(message_id: str, *, state: str, delivery: Optional[str] = None,
             done.set()
 
 
-def mark_message_delivered(message_id: str) -> None:
-    """Called by the loop/continuation only after the message became a user turn."""
-    if message_id:
-        _mark_entry(str(message_id), state="delivered", delivery="conversation")
+def mark_message_delivered(message_id: str, db_path: Optional[str] = None) -> None:
+    """The message became a user row in the target transcript."""
+    mid = str(message_id or "")
+    if not mid:
+        return
+    _mark_entry(mid, state="delivered", delivery="conversation")
+    if db_path:
+        try:
+            collab.mark_delivered(db_path, mid)
+        except collab.CollabStoreError:
+            logger.warning("collaboration delivery write failed for %s", mid, exc_info=True)
 
 
-def mark_message_delivered_if_recorded(message_id: str, db: Any, session_ids: Any) -> bool:
+def mark_message_delivered_if_recorded(message_id: str, db: Any, session_ids: Any,
+                                       db_path: Optional[str] = None) -> bool:
     """Promote to ``delivered`` only after the exact message is a stored user row.
 
     A cold continuation runs ``run_conversation`` in a worker; the user row is
@@ -217,7 +263,7 @@ def mark_message_delivered_if_recorded(message_id: str, db: Any, session_ids: An
         for row in rows or ():
             if (isinstance(row, dict) and row.get("role") == "user"
                     and marker in str(row.get("content") or "")):
-                mark_message_delivered(mid)
+                mark_message_delivered(mid, db_path or getattr(db, "db_path", None))
                 return True
     return False
 
@@ -267,9 +313,17 @@ def _message_row(entries: list[dict[str, Any]]) -> dict[str, Any]:
     return {"role": "user", "content": "\n\n".join(blocks), "display_kind": "agent_message"}
 
 
-def _mark_entries_delivered(entries: list[dict[str, Any]]) -> None:
+def _mark_entries_delivered(entries: list[dict[str, Any]], agent: Any) -> None:
+    db_path = _store_path(agent)
+    delivered = getattr(agent, _DELIVERED_IDS_ATTR, None)
+    if not isinstance(delivered, list):
+        delivered = []
+        setattr(agent, _DELIVERED_IDS_ATTR, delivered)
     for entry in entries:
-        mark_message_delivered(str(entry.get("message_id") or ""))
+        mid = str(entry.get("message_id") or "")
+        mark_message_delivered(mid, db_path)
+        if mid and mid not in delivered:
+            delivered.append(mid)
 
 
 def inject_inbox_messages(agent: Any, messages: list) -> int:
@@ -288,7 +342,7 @@ def inject_inbox_messages(agent: Any, messages: list) -> int:
     if not entries:
         return 0
     messages.insert(tool_idx + 1, _message_row(entries))
-    _mark_entries_delivered(entries)
+    _mark_entries_delivered(entries, agent)
     return len(entries)
 
 
@@ -305,7 +359,7 @@ def reopen_finished_turn_for_inbox(agent: Any, messages: list) -> bool:
         return False
     messages.append(_message_row(entries))
     setattr(agent, _REOPEN_ATTR, reopens + 1)
-    _mark_entries_delivered(entries)
+    _mark_entries_delivered(entries, agent)
     return True
 
 
@@ -314,9 +368,15 @@ def reject_undelivered_inbox(agent: Any, reason: str) -> int:
     but never processed. Mark them rejected rather than leaving a false
     ``accepted`` state behind."""
     entries = _pop_inbox(agent)
+    db_path = _store_path(agent)
     for entry in entries:
-        _mark_entry(str(entry.get("message_id") or ""), state="rejected",
-                    delivery=None, reason=reason)
+        mid = str(entry.get("message_id") or "")
+        _mark_entry(mid, state="rejected", delivery=None, reason=reason)
+        if db_path and mid:
+            try:
+                collab.mark_rejected(db_path, mid, reason)
+            except collab.CollabStoreError:
+                logger.warning("collaboration rejection write failed for %s", mid, exc_info=True)
     return len(entries)
 
 
@@ -391,6 +451,30 @@ def _resolve_target(sender: Any, target: str) -> tuple[Optional[dict[str, Any]],
             "profile_key": record.get("profile_key") or _profile_key(record),
         }, None
 
+    # Stage 4: a durable child survives the live/recent registry. Only a row whose
+    # persisted root + profile match this sender is even considered.
+    store_agent = _root_agent(sender) or sender
+    if root_sid and _profile_key(sender):
+        from tools.delegate_tool_resumable import load_tree_member
+        durable = load_tree_member(store_agent, root_sid, _profile_key(sender), target)
+        if durable is not None:
+            sid = durable.get("subagent_id") or target
+            if sid == sender_info.get("id"):
+                return None, "self"
+            state = durable.get("state")
+            state = "resumable" if state in ("resumable", "completed") else state
+            record = {
+                **durable, "subagent_id": sid, "state": state,
+                "owner_agent_session_id": root_sid,
+                "root_session_id": durable.get("root_session_id") or root_sid,
+                "profile_key": durable.get("profile_key") or _profile_key(sender),
+            }
+            return {
+                "id": sid, "session_id": durable.get("session_id"), "kind": "subagent",
+                "agent": None, "record": record, "state": state,
+                "root_session_id": record["root_session_id"], "profile_key": record["profile_key"],
+            }, None
+
     return None, "unknown_target"
 
 
@@ -411,87 +495,20 @@ def _authorized(sender: Any, target: dict[str, Any]) -> tuple[bool, Optional[str
 
 # ── Send engine ────────────────────────────────────────────────────────────
 
-def _fingerprint(sender_id: str, target_id: str, content: str) -> str:
-    return hashlib.sha256(f"{sender_id}\0{target_id}\0{content}".encode()).hexdigest()
+def _fingerprint(sender_id: str, target_input: str, content: str) -> str:
+    return collab.fingerprint_for(sender_id, target_input, content)
 
 
-def _reserve(
-    message_id: str, fingerprint: str, sender: dict[str, Any], target: dict[str, Any],
-    *, content: str = "", target_input: str = "",
-) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
-    """``(entry, existing)``; existing is returned for an idempotent duplicate or
-    a conflict. The first caller owns the entry."""
-    with _LEDGER_LOCK:
-        existing = _LEDGER.get(message_id)
-        if existing is not None:
-            if existing.get("fingerprint") != fingerprint:
-                return None, {"conflict": True, "entry": existing}
-            return None, {"conflict": False, "entry": existing}
-        entry = {
-            "message_id": message_id,
-            "fingerprint": fingerprint,
-            "sender": sender,
-            "recipient": _target_public(target),
-            "content": content,
-            "target_input": target_input,
-            "state": "pending",
-            "delivery": None,
-            "reason": None,
-            "error": None,
-            "created_at": _now(),
-            "updated_at": _now(),
-            "done": threading.Event(),
-        }
-        _LEDGER[message_id] = entry
-        while len(_LEDGER) > _LEDGER_CAP:
-            _LEDGER.popitem(last=False)
-        return entry, None
+def _reject(message_id: Optional[str], reason: str, error: Optional[str] = None) -> dict[str, Any]:
+    return {"message_id": message_id, "state": "rejected", "accepted": False,
+            "reason": reason, "error": error}
 
 
-def _duplicate_for_sender(message_id: str, sender_id: str, target_input: str,
-                          content: str) -> Optional[dict[str, Any]]:
-    """Replay a duplicate id for its original sender before target resolution.
-
-    A retry must keep working after its target leaves the live/recent registry.
-    Only the original sender can replay; a different sender still goes through
-    normal target authorization (and then the conflict check), so this does not
-    turn the ledger into a cross-tree existence oracle.
-    """
-    with _LEDGER_LOCK:
-        entry = _LEDGER.get(message_id)
-        if entry is None or str((entry.get("sender") or {}).get("id") or "") != sender_id:
-            return None
-        if entry.get("target_input") != target_input or entry.get("content") != content:
-            return {"conflict": True, "entry": entry}
-        done = entry.get("done")
-        pending = entry.get("state") == "pending"
-    if pending and done is not None:
-        done.wait(5.0)
-    return {"conflict": False, "entry": entry}
-
-
-def _existing_response(message_id: str, existing: dict[str, Any]) -> dict[str, Any]:
-    if existing.get("conflict"):
-        return {"message_id": message_id, "state": "rejected", "accepted": False,
-                "reason": "message_id_conflict",
-                "error": "message_id already belongs to a different sender, recipient, or body"}
-    prior = existing["entry"]
-    done = prior.get("done")
-    if done is not None and prior.get("state") == "pending":
-        done.wait(5.0)
-    return _entry_public(prior)
-
-
-def _reject(entry: Optional[dict[str, Any]], reason: str, error: Optional[str] = None) -> dict[str, Any]:
-    if entry is not None:
-        _mark_entry(entry["message_id"], state="rejected", delivery=None, reason=reason, error=error)
-        return _entry_public(entry)
-    return {"message_id": None, "state": "rejected", "accepted": False, "reason": reason, "error": error}
-
-
-def _accept(entry: dict[str, Any], delivery: str) -> dict[str, Any]:
-    _mark_entry(entry["message_id"], state="accepted", delivery=delivery)
-    return _entry_public(entry)
+def _accepted_row(row: Optional[dict[str, Any]], reason: str = "internal_error") -> dict[str, Any]:
+    if row is None:
+        return _reject(None, reason)
+    entry = _mirror_row(row)
+    return _entry_public(entry) if entry else _reject(row.get("message_id"), reason)
 
 
 def _owner_agent_for(target: dict[str, Any], sender: Any) -> tuple[Optional[Any], Optional[str]]:
@@ -514,8 +531,17 @@ def _owner_agent_for(target: dict[str, Any], sender: Any) -> tuple[Optional[Any]
     return None, "owner_unavailable"
 
 
-def _send_to_live(entry: dict[str, Any], target: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Queue into the live target's inbox under the registry lock. None = retry."""
+def _enqueue(agent: Any, payload: dict[str, Any]) -> bool:
+    return enqueue_agent_inbox(agent, {
+        "message_id": payload["message_id"],
+        "sender_id": payload["sender"]["id"],
+        "sender_name": payload["sender"]["name"],
+        "content": payload["content"],
+    })
+
+
+def _send_to_live(payload: dict[str, Any], target: dict[str, Any]) -> tuple[bool, Optional[str]]:
+    """Queue into the live target's inbox under the registry lock."""
     from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
 
     agent = target.get("agent")
@@ -523,60 +549,126 @@ def _send_to_live(entry: dict[str, Any], target: dict[str, Any]) -> Optional[dic
     with _active_subagents_lock:
         record = _active_subagents.get(target_id)
         if record is None or record.get("agent") is not agent:
-            return None
+            return False, "target_finished_before_delivery"
         if record.get("accepting_messages", True) is False or getattr(agent, "_interrupt_requested", False):
-            return _reject(entry, "target_cancelled")
-        ok = enqueue_agent_inbox(agent, {
-            "message_id": entry["message_id"],
-            "sender_id": entry["sender"]["id"],
-            "sender_name": entry["sender"]["name"],
-            "content": entry["content"],
-        })
-        if not ok:
-            return _reject(entry, "target_cancelled")
-    return _accept(entry, "next_step_inbox")
+            return False, "target_cancelled"
+        if not _enqueue(agent, payload):
+            return False, "target_cancelled"
+    return True, None
 
 
-def _send_to_root(entry: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
-    root = target.get("agent")
-    if root is None:
-        return _reject(entry, "root_unavailable")
-    if not (getattr(root, "status", None) == "running" or getattr(root, "_current_turn_id", None)):
-        return _reject(entry, "target_idle")
-    ok = enqueue_agent_inbox(root, {
-        "message_id": entry["message_id"],
-        "sender_id": entry["sender"]["id"],
-        "sender_name": entry["sender"]["name"],
-        "content": entry["content"],
-    })
-    return _accept(entry, "next_step_inbox") if ok else _reject(entry, "target_cancelled")
-
-
-def _send_to_stopped(entry: dict[str, Any], target: dict[str, Any], sender: Any) -> dict[str, Any]:
+def _dispatch_cold(payload: dict[str, Any], target: dict[str, Any], sender: Any,
+                   db_path: str, tree_id: str) -> dict[str, Any]:
     record = target.get("record") or {}
     state = record.get("state") or "resumable"
     if state != "resumable":
-        return _reject(entry, "target_stopping" if state == "stopping" else "target_closed")
+        collab.release_dispatch(db_path, tree_id, payload["message_id"],
+                                "target_stopping" if state == "stopping" else "target_closed")
+        return _rejected_from_store(db_path, payload["message_id"])
     if not record.get("resume") and not record.get("session_id") and not record.get("route_request"):
-        return _reject(entry, "not_continuable")
+        collab.release_dispatch(db_path, tree_id, payload["message_id"], "not_continuable")
+        return _rejected_from_store(db_path, payload["message_id"])
     owner, err = _owner_agent_for(target, sender)
     if owner is None:
-        return _reject(entry, err or "owner_unavailable")
+        collab.release_dispatch(db_path, tree_id, payload["message_id"], err or "owner_unavailable")
+        return _rejected_from_store(db_path, payload["message_id"])
+
     from tools.delegate_tool_continue import continue_subagent
 
     text = (
-        f"[agent message {entry['message_id']}]\n"
-        f"From agent {entry['sender']['name']} ({entry['sender']['id']}):\n{entry['content']}"
+        f"[agent message {payload['message_id']}]\n"
+        f"From agent {payload['sender']['name']} ({payload['sender']['id']}):\n{payload['content']}"
     )
     try:
         raw = continue_subagent(target.get("id"), text, owner, background=True,
-                                message_meta={"message_id": entry["message_id"]})
+                                message_meta={"message_id": payload["message_id"],
+                                              "round": payload.get("round")})
         result = json.loads(raw) if isinstance(raw, str) else {}
-    except Exception as exc:  # health: allow BLE001 -- tool boundary returns an explicit rejected state
-        return _reject(entry, "continuation_failed", str(exc))
+    except Exception:  # health: allow BLE001 -- ambiguity becomes needs_review, never a retry
+        logger.warning("cold message dispatch outcome unknown for %s", payload["message_id"], exc_info=True)
+        collab.mark_needs_review(db_path, payload["message_id"], "dispatch_outcome_unknown")
+        collab.release_round(db_path, tree_id)
+        return _accepted_row(collab.get_message(db_path, payload["message_id"]), "needs_review")
     if result.get("error"):
-        return _reject(entry, "continuation_refused", str(result["error"]))
-    return _accept(entry, "continuation")
+        collab.release_dispatch(db_path, tree_id, payload["message_id"],
+                                "continuation_refused", str(result["error"]))
+        return _rejected_from_store(db_path, payload["message_id"])
+    return _accepted_row(collab.get_message(db_path, payload["message_id"]))
+
+
+def _rejected_from_store(db_path: str, message_id: str) -> dict[str, Any]:
+    row = collab.get_message(db_path, message_id)
+    entry = _mirror_row(row)
+    return _entry_public(entry) if entry else _reject(message_id, "continuation_refused")
+
+
+def _duplicate_response(db_path: str, mid: str, sender_id: str, target_text: str,
+                        text: str) -> dict[str, Any]:
+    """An id collision during admission: the winner may be this same sender retrying
+    concurrently (idempotent) or another sender (conflict)."""
+    row = collab.get_message(db_path, mid)
+    if (row is not None and str(row.get("sender_id")) == sender_id
+            and row.get("fingerprint") == _fingerprint(sender_id, target_text, text)):
+        entry = _mirror_row(row)
+        return _entry_public(entry) if entry else _reject(mid, "unknown_target")
+    return _reject(mid, "message_id_conflict",
+                   "message_id already belongs to a different sender, recipient, or body")
+
+
+def _deliver_root(root: Any, target_info: dict[str, Any], payload: dict[str, Any], db_path: str,
+                  tree_id: str, sender: dict[str, Any], target_text: str, text: str,
+                  round_no: int) -> dict[str, Any]:
+    mid = payload["message_id"]
+    if root is None:
+        return _reject(mid, "root_unavailable")
+    if not (getattr(root, "status", None) == "running" or getattr(root, "_current_turn_id", None)):
+        return _reject(mid, "target_idle")
+    row, why = collab.begin_inbox_message(
+        db_path, tree_id, mid, sender_id=str(sender["id"]),
+        sender_session_id=sender.get("session_id"), recipient_id="lead",
+        recipient_session_id=_root_session_id(root), target_input=target_text,
+        fingerprint=_fingerprint(str(sender["id"]), target_text, text), round_no=round_no)
+    if row is None:
+        return (_duplicate_response(db_path, mid, str(sender["id"]), target_text, text)
+                if why == "duplicate" else _reject(mid, _admission_reason(why)))
+    if not _enqueue(root, payload):
+        collab.mark_rejected(db_path, mid, "target_cancelled")
+        return _rejected_from_store(db_path, mid)
+    return _accepted_row(row)
+
+
+def _deliver_live(target_info: dict[str, Any], payload: dict[str, Any], db_path: str, tree_id: str,
+                  sender: dict[str, Any], target_text: str, text: str,
+                  round_no: int) -> dict[str, Any]:
+    mid = payload["message_id"]
+    row, why = collab.begin_inbox_message(
+        db_path, tree_id, mid, sender_id=str(sender["id"]),
+        sender_session_id=sender.get("session_id"), recipient_id=str(target_info["id"]),
+        recipient_session_id=target_info.get("session_id"), target_input=target_text,
+        fingerprint=_fingerprint(str(sender["id"]), target_text, text), round_no=round_no)
+    if row is None:
+        return (_duplicate_response(db_path, mid, str(sender["id"]), target_text, text)
+                if why == "duplicate" else _reject(mid, _admission_reason(why)))
+    ok, live_why = _send_to_live(payload, target_info)
+    if not ok:
+        collab.mark_rejected(db_path, mid, live_why or "target_cancelled")
+        return _rejected_from_store(db_path, mid)
+    return _accepted_row(row)
+
+
+def _deliver_cold(target_info: dict[str, Any], payload: dict[str, Any], sender_agent: Any, db_path: str,
+                  tree_id: str, sender: dict[str, Any], target_text: str, text: str,
+                  round_no: int) -> dict[str, Any]:
+    mid = payload["message_id"]
+    row, why = collab.begin_dispatch_message(
+        db_path, tree_id, mid, sender_id=str(sender["id"]),
+        sender_session_id=sender.get("session_id"), recipient_id=str(target_info["id"]),
+        recipient_session_id=target_info.get("session_id"), target_input=target_text,
+        fingerprint=_fingerprint(str(sender["id"]), target_text, text), round_no=round_no)
+    if row is None:
+        return (_duplicate_response(db_path, mid, str(sender["id"]), target_text, text)
+                if why == "duplicate" else _reject(mid, _admission_reason(why)))
+    return _dispatch_cold({**payload, "round": round_no}, target_info, sender_agent, db_path, tree_id)
 
 
 def send_agent_message(sender_agent: Any, target: Optional[str], message: Optional[str], *,
@@ -595,39 +687,173 @@ def send_agent_message(sender_agent: Any, target: Optional[str], message: Option
     if not sender.get("id"):
         return _reject(None, "missing_sender")
     target_text = str(target or "").strip()
-    duplicate = _duplicate_for_sender(mid, str(sender["id"]), target_text, text)
-    if duplicate is not None:
-        return _existing_response(mid, duplicate)
+    db_path = _store_path(sender_agent)
+    if not db_path:
+        return _reject(mid, "store_unavailable")
+
+    collab.maybe_recover(db_path)
+
+    # Idempotency is a durable property: replay before target resolution so a retry
+    # keeps working after the target left the live/recent registry.
+    existing = collab.get_message(db_path, mid)
+    if existing is not None and str(existing.get("sender_id")) == str(sender["id"]):
+        if existing.get("fingerprint") != _fingerprint(str(sender["id"]), target_text, text):
+            return _reject(mid, "message_id_conflict",
+                           "message_id already belongs to a different sender, recipient, or body")
+        entry = _mirror_row(existing)
+        return _entry_public(entry) if entry else _reject(mid, "unknown_target")
+
     target_info, why = _resolve_target(sender_agent, target_text)
     if target_info is None:
-        return _reject(None, why or "invalid_target")
+        return _reject(mid, why or "invalid_target")
     allowed, why = _authorized(sender_agent, target_info)
     if not allowed:
-        return _reject(None, why or "unauthorized")
+        return _reject(mid, why or "unauthorized")
 
-    fp = _fingerprint(str(sender["id"]), str(target_info["id"]), text)
-    entry, existing = _reserve(mid, fp, sender, target_info, content=text, target_input=target_text)
-    if existing is not None:
-        return _existing_response(mid, existing)
+    tree_id = target_info.get("root_session_id") or _root_session_id(sender_agent)
+    profile = _profile_key(sender_agent)
+    try:
+        t = collab.ensure_tree(db_path, tree_id, profile)
+    except collab.CollabStoreError as exc:
+        return _reject(mid, "store_unavailable", str(exc))
+    if t is None:
+        return _reject(mid, "store_unavailable")
+    if t.get("state") != "active":
+        return _reject(mid, "tree_stopped")
+    sender_round = getattr(sender_agent, _COLLAB_ROUND_ATTR, 0)
+    round_no = (int(sender_round) if isinstance(sender_round, int) else 0) + 1
+    if round_no > int(t.get("max_rounds") or 0):
+        return _reject(mid, "rounds_exhausted")
+
+    payload = {"message_id": mid, "sender": sender, "content": text,
+               "target_input": target_text, "round": round_no}
 
     try:
         if target_info["kind"] == "root":
-            return _send_to_root(entry, target_info)
-
+            return _deliver_root(target_info.get("agent"), target_info, payload, db_path, tree_id,
+                                 sender, target_text, text, round_no)
         record = target_info.get("record") or {}
-        live = target_info.get("agent") is not None and record.get("agent") is not None
-        if live:
-            result = _send_to_live(entry, target_info)
-            if result is not None:
-                return result
-            # It finished between resolution and enqueue: re-resolve once and
-            # fall through to the cold continuation if it is now retained.
-            target_info, why = _resolve_target(sender_agent, str(target or ""))
-            if target_info is None or target_info.get("agent") is not None:
-                return _reject(entry, why or "target_closed")
-        return _send_to_stopped(entry, target_info, sender_agent)
-    except Exception as exc:  # health: allow BLE001 -- every failure becomes an explicit message state
-        return _reject(entry, "internal_error", str(exc))
+        if target_info.get("agent") is not None and record.get("agent") is not None:
+            return _deliver_live(target_info, payload, db_path, tree_id, sender, target_text, text, round_no)
+        return _deliver_cold(target_info, payload, sender_agent, db_path, tree_id,
+                             sender, target_text, text, round_no)
+    except collab.CollabStoreError as exc:
+        return _reject(mid, "store_unavailable", str(exc))
+    except Exception as exc:  # health: allow BLE001 -- every failure becomes an explicit state
+        logger.warning("agent message %s failed after admission", mid, exc_info=True)
+        try:
+            if collab.mark_needs_review(db_path, mid, "dispatch_outcome_unknown"):
+                collab.release_round(db_path, tree_id)
+        except collab.CollabStoreError:
+            pass
+        return _reject(mid, "internal_error", str(exc))
+
+
+def _admission_reason(why: Optional[str]) -> str:
+    return {
+        "duplicate": "message_id_conflict",
+        "unknown_tree": "store_unavailable",
+        "rounds_exhausted": "rounds_exhausted",
+        "concurrency_exhausted": "concurrency_exhausted",
+        "tree_stopped": "tree_stopped",
+    }.get(str(why), str(why or "rejected"))
+
+
+# ── run boundaries ─────────────────────────────────────────────────────────
+
+def _run_outcome(result: Any, agent: Any) -> str:
+    if isinstance(result, dict) and result.get("error"):
+        return "failed"
+    if getattr(agent, "_interrupt_requested", False):
+        return "interrupted"
+    if isinstance(result, dict) and result.get("completed") is False:
+        return "incomplete"
+    return "completed"
+
+
+def _mark_delivered_processed(agent: Any, outcome: str) -> None:
+    ids = getattr(agent, _DELIVERED_IDS_ATTR, None)
+    if not isinstance(ids, list) or not ids:
+        return
+    db_path = _store_path(agent)
+    if db_path:
+        for mid in list(ids):
+            try:
+                if collab.mark_processed(db_path, str(mid), outcome):
+                    _mark_entry(str(mid), state="processed", delivery="conversation")
+            except collab.CollabStoreError:
+                logger.warning("collaboration processed write failed for %s", mid, exc_info=True)
+    ids.clear()
+
+
+def finish_collaboration_run(agent: Any, result: Any) -> None:
+    """Single exit hook for every turn envelope.
+
+    A root whose turn was interrupted closes its tree: queued work is rejected and
+    later sends/recovery cannot resurrect it. Messages this run delivered are
+    ``processed`` (the run consumed them); an outcome is recorded, not a success claim.
+    """
+    db_path = _store_path(agent)
+    if not db_path:
+        return
+    if not getattr(agent, "_subagent_id", None) and getattr(agent, "_interrupt_requested", False):
+        root_sid = getattr(agent, "session_id", None)
+        if isinstance(root_sid, str) and root_sid:
+            collab.stop_tree(db_path, root_sid, "root_stopped")
+            for record in _live_records().values():
+                if record.get("root_session_id") != root_sid:
+                    continue
+                record["accepting_messages"] = False
+                member = record.get("agent")
+                if member is not None:
+                    # Stop work this tree already dispatched; a message-driven
+                    # continuation is owned by the root but not in its turn's child list.
+                    member._interrupt_requested = True
+                    reject_undelivered_inbox(member, "tree_stopped")
+    _mark_delivered_processed(agent, _run_outcome(result, agent))
+
+
+def finish_message_run(db_path: Optional[str], message_id: Optional[str], delivered: bool,
+                       outcome: str) -> None:
+    """Cold continuation boundary: ``processed`` only after the exact row was
+    materialized; a run that failed before persistence is rejected, never claimed."""
+    if not db_path or not message_id:
+        return
+    try:
+        if delivered:
+            if collab.mark_processed(db_path, str(message_id), outcome):
+                _mark_entry(str(message_id), state="processed", delivery="conversation")
+        else:
+            reason = "continuation_failed_before_delivery"
+            if collab.mark_rejected(db_path, str(message_id), reason):
+                _mark_entry(str(message_id), state="rejected", delivery=None, reason=reason)
+    except collab.CollabStoreError:
+        logger.warning("cold collaboration terminal write failed for %s", message_id, exc_info=True)
+
+
+def refresh_cold_message_delivery(agent: Any) -> None:
+    """Turn-start verification for a message-driven continuation.
+
+    ``run_conversation`` persists the user turn before the first step boundary, so
+    this promotes ``accepted`` to ``delivered`` while the run is still going (not only
+    at run end). A missing row changes nothing; the terminal boundary uses the same
+    exact-marker check, never a call-boundary guess.
+    """
+    meta = getattr(agent, "_delegate_message_meta", None)
+    if not isinstance(meta, dict) or getattr(agent, "_delegate_message_delivered", False) is True:
+        return
+    mid = meta.get("message_id")
+    db = getattr(agent, "_session_db", None)
+    if not mid or db is None:
+        return
+    try:
+        db_path = getattr(db, "db_path", None)
+        if mark_message_delivered_if_recorded(
+                str(mid), db, [getattr(agent, "session_id", None), meta.get("session_id")],
+                db_path=str(db_path) if db_path else None):
+            agent._delegate_message_delivered = True
+    except Exception:
+        logger.debug("cold delivery refresh failed for %s", mid, exc_info=True)
 
 
 # ── Discovery ──────────────────────────────────────────────────────────────
@@ -680,4 +906,23 @@ def list_tree_agents(caller_agent: Any) -> list[dict[str, Any]]:
             "parent_id": record.get("parent_id"), "goal": record.get("goal"),
             "self": sid == caller_info.get("id"),
         }
+
+    # Stage 4: durable members are discoverable after the live/recent registry is gone.
+    if root_sid and profile:
+        store_agent = root or caller_agent
+        collab.maybe_recover(collab.db_path_for(store_agent))
+        try:
+            from tools.delegate_tool_resumable import list_tree_members
+            durable_rows = list_tree_members(store_agent, root_sid, profile)
+        except Exception:  # health: allow BLE001 -- discovery degrades to live/recent only
+            durable_rows = []
+        for record in durable_rows:
+            sid = record.get("subagent_id")
+            if not sid or sid in rows:
+                continue
+            rows[sid] = {
+                "id": sid, "session_id": record.get("session_id"), "name": sid, "kind": "subagent",
+                "status": "durable", "parent_id": record.get("parent_id"),
+                "goal": record.get("goal"), "self": sid == caller_info.get("id"),
+            }
     return [rows[key] for key in sorted(rows)]

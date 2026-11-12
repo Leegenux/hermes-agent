@@ -264,7 +264,9 @@ def _spec(child: Any) -> Optional[dict[str, Any]]:
     route = build.get("route")
     return {"goal": build.get("goal"), "context": build.get("context"), "toolsets": build.get("toolsets"),
             "endpoint": list(build.get("endpoint") or ()), "model": getattr(child, "model", None),
-            "session_id": session_id, "route_request": getattr(route, "request", None)}
+            "session_id": session_id, "route_request": getattr(route, "request", None),
+            # Same-tree messaging needs durable ownership after the live registry is gone.
+            "root_session_id": build.get("root_session_id"), "profile_key": build.get("profile_key")}
 
 
 def record_start(run: Any) -> None:
@@ -714,6 +716,53 @@ def last_workspace(parent_agent: Any, sid: str) -> Optional[dict[str, Any]]:
         return None
     worktree = record.get("worktree") if isinstance(record.get("worktree"), dict) else None
     return {"cwd": cwd, "worktree": worktree if worktree and os.path.isdir(worktree.get("path") or "") else None}
+
+
+# ── same-tree durable membership ───────────────────────────────────────────
+def _norm_path(value: Any) -> Optional[str]:
+    if isinstance(value, (str, Path)) and str(value):
+        return os.path.normcase(os.path.abspath(os.path.expanduser(str(value))))
+    return None
+
+
+def _same_tree(record: dict[str, Any], root_session_id: str, profile_key: str) -> bool:
+    if str(record.get("root_session_id") or "") != str(root_session_id or ""):
+        return False
+    return _norm_path(record.get("profile_key")) == _norm_path(profile_key)
+
+
+def load_tree_member(parent_agent: Any, root_session_id: str, profile_key: str,
+                     sid: str) -> Optional[dict[str, Any]]:
+    """A durable child of *root_session_id* in *profile_key*, or None. This is the only
+    post-restart target source; a row from another tree/profile never resolves."""
+    record = _write(_db_path_for(parent_agent), lambda conn: _row(conn, sid))
+    if not record or not _same_tree(record, root_session_id, profile_key):
+        return None
+    return record
+
+
+def list_tree_members(parent_agent: Any, root_session_id: str, profile_key: str,
+                      limit: int = 64) -> list[dict[str, Any]]:
+    """Durable members of this root/profile that are still addressable, newest first."""
+    path = _db_path_for(parent_agent)
+    if path is None:
+        return []
+    def _do(conn):
+        rows = conn.execute(
+            "SELECT subagent_id, record_json, state FROM resumable_subagents "
+            "WHERE json_extract(record_json, '$.root_session_id')=? AND state != 'expired' "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (str(root_session_id), int(limit))).fetchall()
+        out = []
+        for sid, raw, state in rows:
+            try:
+                record = json.loads(raw or "{}")
+            except (TypeError, ValueError):
+                continue
+            if _same_tree(record, root_session_id, profile_key):
+                out.append({**record, "subagent_id": sid, "state": state})
+        return out
+    return _write(path, _do) or []
 
 
 # ── worktree sweep pin ─────────────────────────────────────────────────────

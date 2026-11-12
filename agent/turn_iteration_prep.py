@@ -183,8 +183,9 @@ def prepare_iteration(
     # Same-tree messages accepted at the previous step boundary become their own
     # user row after the newest tool result (never an edit of the persisted tool row).
     with suppress(Exception):
-        from tools.delegate_tool_messages import inject_inbox_messages
+        from tools.delegate_tool_messages import inject_inbox_messages, refresh_cold_message_delivery
         inject_inbox_messages(agent, messages)
+        refresh_cold_message_delivery(agent)
 
     # One-shot run-budget wrap-up notice at 80% of agent.run_budget_seconds, appended to the
     # newest tool result; off with no budget.

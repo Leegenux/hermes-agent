@@ -459,6 +459,13 @@ def _register_child(
         "owner_transport": owner_transport,
         "owner_session_record": owner_session_record,
     })
+    # Durable tree ownership. Best effort: a failed write degrades messaging to
+    # fail-closed at send time rather than failing the delegation itself.
+    try:
+        from tools.delegate_tool_collab import ensure_tree_for_child
+        ensure_tree_for_child(child, parent_agent)
+    except Exception:
+        logger.debug("collaboration tree registration failed for %s", _subagent_id, exc_info=True)
     return _subagent_id
 
 def _create_isolated_worktree(parent_agent: Any, parent_task_id: Any, subagent_id: Optional[str]):
@@ -1015,20 +1022,30 @@ class _ChildRun:
             # only after its user row is actually stored, never at call entry.
             _msg_meta = getattr(child, "_delegate_message_meta", None)
             _initial_sid = getattr(child, "session_id", None)
+            _result = None
             try:
                 # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
                 with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
-                    return child.run_conversation(
+                    _result = child.run_conversation(
                         user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
                     )
+                    return _result
             finally:
                 if isinstance(_msg_meta, dict) and _msg_meta.get("message_id"):
                     try:
-                        from tools.delegate_tool_messages import mark_message_delivered_if_recorded
-                        mark_message_delivered_if_recorded(
-                            str(_msg_meta["message_id"]), getattr(child, "_session_db", None),
-                            [getattr(child, "session_id", None), _initial_sid],
+                        from tools.delegate_tool_messages import (
+                            finish_message_run, mark_message_delivered_if_recorded,
                         )
+                        db_path = getattr(getattr(child, "_session_db", None), "db_path", None)
+                        delivered = mark_message_delivered_if_recorded(
+                            str(_msg_meta["message_id"]), getattr(child, "_session_db", None),
+                            [getattr(child, "session_id", None), _initial_sid], db_path=db_path,
+                        )
+                        outcome = ("completed" if isinstance(_result, dict) and _result.get("completed")
+                                   and not _result.get("error") else
+                                   "interrupted" if getattr(child, "_interrupt_requested", False) else "failed")
+                        finish_message_run(str(db_path) if db_path else None,
+                                           str(_msg_meta["message_id"]), delivered, outcome)
                     except Exception:
                         logger.debug("cold message delivery verification failed", exc_info=True)
 

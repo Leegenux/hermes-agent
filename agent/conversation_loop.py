@@ -1869,6 +1869,9 @@ def run_conversation(
     if isinstance(result, dict):
         result["user_intervened"] = bool(getattr(agent, "_turn_user_intervened", False))
     _close_durable_failed_turn(agent, result)
+    with suppress(Exception):
+        from tools.delegate_tool_messages import finish_collaboration_run
+        finish_collaboration_run(agent, result)
     return result
 
 

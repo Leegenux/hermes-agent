@@ -124,6 +124,9 @@ def _start(
         children[0][2]._delegate_continue_history = history
         if message_meta:
             children[0][2]._delegate_message_meta = dict(message_meta)
+            _round = message_meta.get("round")
+            if isinstance(_round, int) and _round >= 0:
+                children[0][2]._delegate_collab_round = _round
         from tools.delegate_tool_resumable import hold_claim, last_workspace
         children[0][2]._delegate_continue_workspace = last_workspace(parent_agent, sid)
         if record is not None:  # a run that fails before it records itself hands the claim back
