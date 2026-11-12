@@ -728,11 +728,23 @@ def _profile_dbs(*, include_run_elsewhere: bool = False) -> list[Any]:
 
 
 def _settings_of(home: Path) -> tuple[float, int]:
-    """*home*'s own ``delegation`` limits, read under its scope (the sweep runs under whichever profile started it)."""
-    from agent.runtime_scope import bind_profile_scope
+    """*home*'s own ``delegation`` limits, read under its scope (the sweep runs under whichever profile started it).
+
+    v0.23.1 has no ``agent.runtime_scope`` (it arrived with the newer profile-scope stack). Only the
+    home override is needed to read this profile's config, and that also keeps upstream's
+    ``hydrate_secrets=False`` intent: a pin sweep must not hydrate another profile's secrets.
+    """
+    from hermes_constants import (
+        get_hermes_home, hermes_home_key, reset_hermes_home_override, set_hermes_home_override,
+    )
     try:
-        with bind_profile_scope(home, hydrate_secrets=False):
+        if hermes_home_key(home) == hermes_home_key(get_hermes_home()):
             return _settings()
+        token = set_hermes_home_override(home)
+        try:
+            return _settings()
+        finally:
+            reset_hermes_home_override(token)
     except Exception:  # health: allow BLE001 -- an unreadable profile keeps the default cap, never loses its pins
         logger.debug("delegation settings of %s unreadable", home, exc_info=True)
         return _DEFAULT_TTL_HOURS, _DEFAULT_MAX_RESUMABLE
