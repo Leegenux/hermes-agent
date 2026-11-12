@@ -559,6 +559,13 @@ def _send_to_live(payload: dict[str, Any], target: dict[str, Any]) -> tuple[bool
 
 def _dispatch_cold(payload: dict[str, Any], target: dict[str, Any], sender: Any,
                    db_path: str, tree_id: str) -> dict[str, Any]:
+    mid = payload["message_id"]
+    # The reserve transaction and the rebuild are not one atomic step: a root stop can
+    # reject this row in between. Re-read the durable admission before starting any run,
+    # so a row a stop already rejected is never dispatched (no in-flight resurrection).
+    current = collab.get_message(db_path, mid)
+    if current is None or current.get("state") != "accepted":
+        return _rejected_from_store(db_path, mid)
     record = target.get("record") or {}
     state = record.get("state") or "resumable"
     if state != "resumable":
@@ -761,14 +768,55 @@ def _admission_reason(why: Optional[str]) -> str:
 
 # ── run boundaries ─────────────────────────────────────────────────────────
 
-def _run_outcome(result: Any, agent: Any) -> str:
-    if isinstance(result, dict) and result.get("error"):
-        return "failed"
+def run_outcome(result: Any, agent: Any) -> str:
+    """The consuming run's real outcome: ``completed|failed|interrupted|incomplete``.
+
+    The turn finalizer clears ``_interrupt_requested`` before this hook runs, so the
+    envelope's own ``interrupted`` bit is authoritative; the agent flag is only a
+    fallback for callers that never built a finalizer result.
+    """
+    if isinstance(result, dict):
+        if result.get("interrupted"):
+            return "interrupted"
+        if result.get("error"):
+            return "failed"
+        if result.get("completed") is False:
+            return "incomplete"
     if getattr(agent, "_interrupt_requested", False):
         return "interrupted"
-    if isinstance(result, dict) and result.get("completed") is False:
-        return "incomplete"
     return "completed"
+
+
+def gateway_shutdown_ended_turn(result: Any, agent: Any) -> bool:
+    """Whether this turn's recorded interrupt was the gateway's resumable shutdown.
+
+    ``interrupt_issuer`` slugs the trusted ``tool_reason`` the gateway passes
+    (``gateway.run._INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN`` == ``interrupt_control._REASON_GATEWAY_SHUTDOWN``)
+    into ``interrupted_by_system(gateway_shutdown)`` / ``interrupted_during_api_call(gateway_shutdown)``.
+    A plain user stop has no issuer (``interrupted_by_user`` / ``interrupted_during_api_call``).
+
+    Attribution is per turn, never a process-global "shutdown seen once" flag: a user Stop that
+    lands before or after a concurrent shutdown keeps its own reason (native first-cause rules),
+    and a later turn cannot inherit it.
+    """
+    reason = ""
+    if isinstance(result, dict):
+        reason = str(result.get("turn_exit_reason") or "")
+    if not reason:
+        reason = str(getattr(agent, "_tool_interrupt_reason", None) or "")
+    if not reason:
+        return False
+    if reason == "gateway shutdown":
+        return True
+    if reason.startswith(("interrupted_by_system(", "interrupted_during_api_call(")):
+        return "gateway_shutdown" in reason
+    return False
+
+
+def _turn_was_interrupted(result: Any, agent: Any) -> bool:
+    if isinstance(result, dict) and "interrupted" in result:
+        return bool(result.get("interrupted"))
+    return bool(getattr(agent, "_interrupt_requested", False))
 
 
 def _mark_delivered_processed(agent: Any, outcome: str) -> None:
@@ -789,28 +837,40 @@ def _mark_delivered_processed(agent: Any, outcome: str) -> None:
 def finish_collaboration_run(agent: Any, result: Any) -> None:
     """Single exit hook for every turn envelope.
 
-    A root whose turn was interrupted closes its tree: queued work is rejected and
-    later sends/recovery cannot resurrect it. Messages this run delivered are
-    ``processed`` (the run consumed them); an outcome is recorded, not a success claim.
+    A root whose turn was a USER interruption closes its tree: queued work is rejected and
+    later sends/recovery cannot resurrect it. A gateway shutdown is the opposite case — the
+    native lifecycle marks its children resumable, so the tree must stay recoverable rather
+    than be durably stopped by a stop that no person asked for. Messages this run delivered
+    are ``processed`` (the run consumed them); an outcome is recorded, not a success claim.
     """
     db_path = _store_path(agent)
     if not db_path:
         return
-    if not getattr(agent, "_subagent_id", None) and getattr(agent, "_interrupt_requested", False):
+    if not getattr(agent, "_subagent_id", None) and _turn_was_interrupted(result, agent):
         root_sid = getattr(agent, "session_id", None)
         if isinstance(root_sid, str) and root_sid:
-            collab.stop_tree(db_path, root_sid, "root_stopped")
-            for record in _live_records().values():
-                if record.get("root_session_id") != root_sid:
-                    continue
-                record["accepting_messages"] = False
-                member = record.get("agent")
-                if member is not None:
-                    # Stop work this tree already dispatched; a message-driven
-                    # continuation is owned by the root but not in its turn's child list.
-                    member._interrupt_requested = True
-                    reject_undelivered_inbox(member, "tree_stopped")
-    _mark_delivered_processed(agent, _run_outcome(result, agent))
+            if gateway_shutdown_ended_turn(result, agent):
+                # Resumable shutdown: the child records and this tree stay recoverable. A
+                # message row admitted before the shutdown stays accepted; it is NOT a
+                # replayable body, so restart recovery still rejects it as undelivered.
+                logger.info("collaboration tree %s kept active across a resumable gateway shutdown",
+                            root_sid)
+            else:
+                collab.stop_tree(db_path, root_sid, "root_stopped")
+                # The root's own next-step queue is closed too: a later step boundary in
+                # this process must not inject a message the durable tree already rejected.
+                reject_undelivered_inbox(agent, "tree_stopped")
+                for record in _live_records().values():
+                    if record.get("root_session_id") != root_sid:
+                        continue
+                    record["accepting_messages"] = False
+                    member = record.get("agent")
+                    if member is not None:
+                        # Stop work this tree already dispatched; a message-driven
+                        # continuation is owned by the root but not in its turn's child list.
+                        member._interrupt_requested = True
+                        reject_undelivered_inbox(member, "tree_stopped")
+    _mark_delivered_processed(agent, run_outcome(result, agent))
 
 
 def finish_message_run(db_path: Optional[str], message_id: Optional[str], delivered: bool,

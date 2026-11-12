@@ -1034,16 +1034,19 @@ class _ChildRun:
                 if isinstance(_msg_meta, dict) and _msg_meta.get("message_id"):
                     try:
                         from tools.delegate_tool_messages import (
-                            finish_message_run, mark_message_delivered_if_recorded,
+                            finish_message_run, mark_message_delivered_if_recorded, run_outcome,
                         )
                         db_path = getattr(getattr(child, "_session_db", None), "db_path", None)
                         delivered = mark_message_delivered_if_recorded(
                             str(_msg_meta["message_id"]), getattr(child, "_session_db", None),
                             [getattr(child, "session_id", None), _initial_sid], db_path=db_path,
                         )
-                        outcome = ("completed" if isinstance(_result, dict) and _result.get("completed")
-                                   and not _result.get("error") else
-                                   "interrupted" if getattr(child, "_interrupt_requested", False) else "failed")
+                        # A raised run has no envelope: it is a failure, never an inferred
+                        # completion. A returned envelope carries the real interrupted bit
+                        # (the finalizer already cleared the agent flag).
+                        outcome = (run_outcome(_result, child) if isinstance(_result, dict)
+                                   else "interrupted" if getattr(child, "_interrupt_requested", False)
+                                   else "failed")
                         finish_message_run(str(db_path) if db_path else None,
                                            str(_msg_meta["message_id"]), delivered, outcome)
                     except Exception:
