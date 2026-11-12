@@ -1839,7 +1839,7 @@ def _cmd_update_impl_body(args, gateway_mode: bool):
 
     print("☤ Updating Hermes Agent...")
     print()
-    _update_timing.configure(verbose=opts.verbose)
+    _update_timing.configure(verbose=bool(getattr(opts, "verbose", False)))
     _update_timing.start_run()
 
     _update_timing.begin_stage("plan")
