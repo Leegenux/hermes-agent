@@ -15,7 +15,7 @@
         "type": "string"
       },
       "message": {
-        "description": "Required for action='steer': the course correction, delivered to the child as a user message after its current tool calls. Be directive and specific. For 'continue': the child's next instruction.",
+        "description": "Required for action='steer': the course correction, appended to the child's next tool result mid-run. Be directive and specific. For 'continue': the child's next instruction.",
         "type": "string"
       },
       "subagent_id": {
