@@ -29,7 +29,7 @@ def isolated_supervisor(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("already_draining", [False, True])
 async def test_slash_force_reaches_restart_and_does_not_claim_to_wait(already_draining):
-    runner, _ = make_restart_runner()
+    runner, adapter = make_restart_runner()
     runner._draining = already_draining
     runner._restart_requested = already_draining
     runner._running_agents["busy"] = MagicMock()
@@ -37,7 +37,42 @@ async def test_slash_force_reaches_restart_and_does_not_claim_to_wait(already_dr
     reply = await runner._handle_message(event("/restart force"))
     assert runner.request_restart.call_args is not None
     assert runner.request_restart.call_args.kwargs.get("force") is True
-    assert str(reply) == t("gateway.restart.restarting")
+    assert reply is None
+    assert adapter.sent == [t("gateway.restart.restarting")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_draining", [False, True])
+async def test_busy_force_ack_finishes_before_restart(already_draining):
+    runner, adapter = make_restart_runner()
+    runner._draining = already_draining
+    runner._restart_requested = already_draining
+    runner._running_agents["busy"] = MagicMock()
+    sending, release = asyncio.Event(), asyncio.Event()
+    trace = []
+
+    async def send(*_args, **_kwargs):
+        trace.append("send-start")
+        sending.set()
+        await release.wait()
+        trace.append("send-complete")
+        return SimpleNamespace(success=True, error=None, retryable=False)
+
+    adapter.send = send
+    runner.request_restart = MagicMock(side_effect=lambda **_kw: trace.append("restart"))
+    request = asyncio.create_task(runner._handle_message(event("/restart force")))
+    try:
+        await asyncio.wait_for(sending.wait(), timeout=2)
+        runner.request_restart.assert_not_called()
+        release.set()
+        assert await asyncio.wait_for(request, timeout=2) is None
+        assert trace == ["send-start", "send-complete", "restart"]
+        assert runner.request_restart.call_args.kwargs["force"] is True
+    finally:
+        release.set()
+        if not request.done():
+            request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
 
 
 @pytest.mark.asyncio

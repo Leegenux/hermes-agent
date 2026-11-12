@@ -619,12 +619,13 @@ class GatewaySlashCommandsMixin(
         # so a delayed Telegram redelivery is still detectable. Overwritten on every /restart.
         await _write_marker(".restart_last_processed.json", _dedup_payload, "dedup marker")
         active_agents = self._running_agent_count()
-        # Idle: teardown is immediate and a RETURNED ack raced the adapter disconnect (lost on a real
-        # Bot API round trip, #65057), so deliver it first. Draining: the drain waits, the reply lands.
+        # Idle and force: teardown is immediate, so await the ack before requesting restart
+        # (#65057). Only an ordinary draining restart leaves time for the returned reply.
         from gateway.restart_ack import send_restart_ack
         ack = (t("gateway.draining", count=active_agents) if active_agents and not force
                else EphemeralReply(t("gateway.restart.restarting")))
-        sent = not active_agents and await send_restart_ack(self, self._delivery_adapter_for(event.source), event, ack)
+        sent = (force or not active_agents) and await send_restart_ack(
+            self, self._delivery_adapter_for(event.source), event, ack)
         # Under a service manager (systemd/launchd) or Docker/Podman, exit 75 so the supervisor /
         # restart policy restarts us — detached setsid+bash fails there (systemd KillMode=mixed kills
         # the cgroup; tini exits with the gateway). The explicit marker covers ``sudo env -i`` wrappers.
