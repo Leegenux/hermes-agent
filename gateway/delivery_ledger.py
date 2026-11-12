@@ -169,6 +169,12 @@ def _retry_expired(created_at: float, last_error: Any, now: float) -> bool:
     return now - created_at > window
 
 
+def _retry_expired(created_at: float, last_error: Any, now: float) -> bool:
+    """Bound ordinary replay age without discarding a platform's longer flood-control wait."""
+    window = STALE_AFTER_SECONDS if is_flood_error(last_error) else RETRY_WINDOW_SECONDS
+    return now - created_at > window
+
+
 def _scope():
     # Launch home, not get_hermes_home(): a multiplexed gateway records a served profile's replies
     # under that profile's home override, but the boot sweep reads from the launch context, so both

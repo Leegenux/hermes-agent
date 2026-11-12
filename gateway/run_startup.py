@@ -729,6 +729,88 @@ class GatewayStartupMixin:
         task.add_done_callback(_retire)
 
     def _resume_pending_candidates(self, platform=None) -> Optional[list]:
+        """Snapshot resume-pending entries (optionally scoped to ``platform``); None when
+        enumeration failed or the restart-loop breaker tripped for this boot."""
+        try:
+            with self.session_store._lock:
+                self.session_store._ensure_loaded_locked()
+                candidates = [
+                    entry for entry in self.session_store._entries.values()
+                    if entry.resume_pending
+                    and not entry.suspended
+                    and entry.origin is not None
+                    and entry.resume_reason in self._AUTO_RESUME_REASONS
+                    and (platform is None or entry.origin.platform == platform)
+                ]
+        except Exception as exc:
+            logger.warning("Failed to enumerate resume-pending sessions: %s", exc)
+            return None
+        # Restart-loop breaker: only boots WITH restart-interrupted sessions count; when tripped, skip
+        # auto-resume for THIS boot only (inbound still served; sessions stay resume_pending).
+        if candidates:
+            try:
+                while True:
+                    wake.clear()
+                    try:
+                        await asyncio.wait_for(
+                            wake.wait(), timeout=_SEND_PATH_RECOVERY_DEBOUNCE_SECONDS)
+                        continue  # trailing debounce: one quiet window after the last wake
+                    except TimeoutError:
+                        pass
+
+                    candidate = entry["adapter"]
+                    if not _eligible(candidate):
+                        return
+
+                    # Resolve the adapter's transport owner, never the profile of the session that
+                    # happened to cause a delayed failure callback.
+                    from gateway.run import _profile_runtime_scope
+                    if profile == "default":
+                        profile_home = None
+                    else:
+                        profile_home = self._routed_profile_home(profile)
+                        from gateway.run_adapters import UNRESOLVED_PROFILE_HOME
+                        if profile_home is UNRESOLVED_PROFILE_HOME:
+                            return
+                    with self._scope_or_null(
+                        partial(_profile_runtime_scope, hydrate_secrets=False), profile_home):
+                        if not _eligible(candidate):
+                            return
+                        sweep_reason = entry["reason"]
+                        logger.info(
+                            "Send-path recovery sweep begin platform=%s profile=%s reason=%s",
+                            platform.value, profile, sweep_reason)
+                        delivered = await self._redeliver_failed_obligations_for_platform(
+                            platform, profile=profile)
+                        logger.info(
+                            "Send-path recovery sweep end platform=%s profile=%s delivered=%d",
+                            platform.value, profile, delivered)
+
+                    # A wake during the sweep means a newer recovery or a just-committed failure
+                    # needs one coalesced follow-up. No wake means retire without another SELECT.
+                    if not wake.is_set():
+                        return
+            finally:
+                if (jobs.get(key) is entry and entry.get("task") is current):
+                    jobs.pop(key, None)
+
+        task = asyncio.create_task(
+            _run(), name=f"send-path-recovery:{key[0]}:{key[1]}")
+        entry["task"] = task
+        self._retain_background_task(task)
+
+        report_failure = self._late_failure_callback(
+            f"send-path recovery worker failed for {key[0]}:{key[1]}")
+
+        def _retire(finished: asyncio.Task) -> None:
+            # A task cancelled before its coroutine's first turn cannot run its finally block.
+            if jobs.get(key) is entry:
+                jobs.pop(key, None)
+            report_failure(finished)
+
+        task.add_done_callback(_retire)
+
+    def _resume_pending_candidates(self, platform=None) -> Optional[list]:
         from gateway.run_restored_delivery import resume_pending_candidates
         return resume_pending_candidates(self, platform)
 

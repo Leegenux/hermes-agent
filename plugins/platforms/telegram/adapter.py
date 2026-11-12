@@ -210,13 +210,9 @@ from plugins.platforms.telegram.telegram_network import (
     parse_fallback_ip_env, proxy_target_hosts, telegram_verify)
 from plugins.platforms.telegram.telegram_outbound import is_visually_empty, resolve_notifications_mode
 from plugins.platforms.telegram.telegram_send_path_recovery import TelegramSendPathRecoveryMixin, mark_send_path_recovered
-from plugins.platforms.telegram.telegram_flood_cooldown import TelegramFloodCooldownMixin, land_persisted_state
-from plugins.platforms.telegram.telegram_send_errors import LOST, classify_send_exception, explain_username_chat_not_found, is_entity_parse_error, maybe_delivered_result as _maybe_delivered_result, send_error_kind, FLOOD, UNSENT, rich_failure_result
-from plugins.platforms.telegram.telegram_split import (
-    REPLY_FILE_MAX_BYTES, reply_message_count, send_reply_document, split_reply_anchor)
-from plugins.platforms.telegram.telegram_typing_gate import claim_ai_action, typing_may_fire
-from plugins.platforms.telegram.telegram_voice_mention import admit_media, cache_inbound_voice
-from plugins.platforms.telegram.telegram_group_observe import apply_group_observe_attribution, observed_media_note, shared_sender_suffix
+from plugins.platforms.telegram.telegram_send_errors import LOST, is_entity_parse_error, maybe_delivered_result as _maybe_delivered_result, send_error_kind
+from plugins.platforms.telegram.telegram_typing_gate import forget_typing_waiter, typing_may_fire
+from plugins.platforms.telegram.telegram_group_observe import apply_group_observe_attribution, shared_sender_suffix
 from plugins.platforms.telegram.telegram_picker_labels import model_button_labels
 from plugins.platforms.telegram.telegram_topic_routing import TelegramTopicRoutingMixin
 from plugins.platforms.telegram.telegram_vault_code import TelegramVaultCodeMixin
@@ -4396,7 +4392,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         await edit_keeping_prompt(self, query, edit_text)
         # Typing was paused when the approval was sent; the text /approve and /deny paths resume it too.
         if count and cb["chat_id"] is not None:
-            self.resume_typing_for_chat(str(cb["chat_id"]))
+            self.resume_typing_for_chat(str(cb["chat_id"]), metadata={"thread_id": cb.get("thread_id")})
 
     async def _handle_slash_confirm_callback(self, query, data: str, cb: dict[str, Any]) -> None:
         """``sc:<choice>:<confirm_id>`` — resolve a slash-command confirmation."""
@@ -5112,6 +5108,17 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         slot_until[str(normalize_telegram_chat_id(chat_id))] = (
             asyncio.get_running_loop().time() + max(0.0, budget))
 
+    TYPING_SEND_TIMEOUT_SECONDS = 1.5
+
+    async def _keep_typing(self, chat_id: str, interval: float = 0.5, metadata=None,
+                           stop_event: asyncio.Event | None = None) -> None:
+        # Cheap admission checks cover staggered topics; the gate still paces real Bot API calls.
+        await super()._keep_typing(chat_id, interval=interval, metadata=metadata, stop_event=stop_event)
+
+    async def stop_typing(self, chat_id: str, metadata=None) -> None:
+        """Telegram has no cancel action; retire only this topic's pending admission."""
+        forget_typing_waiter(self, chat_id, metadata)
+
     async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
         """Send typing indicator."""
         if not self._bot:
@@ -5123,7 +5130,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 return
             await live.send_typing(chat_id, metadata=metadata)
             return
-        if not typing_may_fire(self, chat_id):
+        if not typing_may_fire(self, chat_id, metadata):
             return
         _is_dm_topic: bool = False
         message_thread_id: Optional[int] = None
