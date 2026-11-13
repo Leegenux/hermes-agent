@@ -436,7 +436,7 @@ def _register_child(
     if owner_session_id and (owner_transport is None or owner_session_record is None):
         owner_transport, owner_session_record = _capture_gateway_steer_authority(owner_session_id)
     _raw_depth = getattr(child, "_delegate_depth", 1)
-    _register_subagent({
+    record = {
         "subagent_id": _subagent_id,
         "parent_id": _str_or_none(getattr(child, "_parent_subagent_id", None)),
         "depth": max(0, _raw_depth - 1) if isinstance(_raw_depth, int) else 0,
@@ -458,7 +458,12 @@ def _register_child(
         "owner_session_id": owner_session_id,
         "owner_transport": owner_transport,
         "owner_session_record": owner_session_record,
-    })
+    }
+    # A cold same-tree continuation registers under the tree lock stop takes: if the stop won,
+    # this raises no live member and the caller refuses to start the run (fail closed).
+    from tools.delegate_tool_messages import register_continuation_or_refuse
+    if not register_continuation_or_refuse(child, parent_agent, lambda: _register_subagent(record)):
+        return None
     # Durable tree ownership. Best effort: a failed write degrades messaging to
     # fail-closed at send time rather than failing the delegation itself.
     try:

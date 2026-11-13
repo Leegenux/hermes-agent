@@ -350,6 +350,62 @@ def begin_inbox_message(db_path: Optional[str], tree_id: str, message_id: str, *
         return _write(db_path, _do)
 
 
+def begin_wake_message(db_path: Optional[str], tree_id: str, message_id: str, *,
+                       sender_id: str, sender_session_id: Optional[str], recipient_id: str,
+                       recipient_session_id: Optional[str], target_input: str, fingerprint: str,
+                       round_no: int) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Durably admit an addressed message for an IDLE root, before its native route wake.
+
+    The row is the durable receipt that a wake was attempted; the gateway's own admission
+    ledger is the durable receipt that a turn was queued. No body is stored here.
+    """
+    def _do(conn):
+        why = _admit(conn, tree_id, round_no)
+        if why:
+            return None, why
+        try:
+            _insert_message(
+                conn, tree_id=tree_id, message_id=message_id, sender_id=sender_id,
+                sender_session_id=sender_session_id, recipient_id=recipient_id,
+                recipient_session_id=recipient_session_id, target_input=target_input,
+                fingerprint=fingerprint, delivery="root_wake", round_no=round_no)
+        except Exception as exc:
+            if "UNIQUE" in str(exc).upper():
+                return None, "duplicate"
+            raise
+        _prune_conn(conn, tree_id)
+        return _fetch_message(conn, message_id), None
+
+    with _tree_lock(tree_id):
+        return _write(db_path, _do)
+
+
+def pending_root_wakes(db_path: Optional[str], root_session_id: str,
+                       states: tuple[str, ...] = ("accepted", "delivered")) -> list[dict[str, Any]]:
+    """Root-bound wake rows that still need a delivery/processing transition."""
+    marks = ",".join("?" for _ in states)
+    def _do(conn):
+        rows = conn.execute(
+            f"SELECT {_select(_MESSAGE_COLS)} FROM delegate_collab_messages "
+            f"WHERE recipient_id='lead' AND delivery='root_wake' AND state IN ({marks}) "
+            "AND (recipient_session_id=? OR recipient_session_id IS NULL) ORDER BY created_at",
+            (*states, str(root_session_id))).fetchall()
+        return [m for m in (_msg(r) for r in rows) if m]
+    return _read(db_path, _do) or []
+
+
+def message_materialized(db_path: Optional[str], message: dict[str, Any]) -> bool:
+    """Exact marker lookup in the target transcript (same rule as recovery)."""
+    def _do(conn):
+        return _marker_recorded(conn, message)
+    return bool(_read(db_path, _do))
+
+
+def tree_lock(tree_id: str) -> threading.RLock:
+    """The per-tree admission lock shared by stop, dispatch and registration."""
+    return _tree_lock(tree_id)
+
+
 def begin_dispatch_message(db_path: Optional[str], tree_id: str, message_id: str, *,
                            sender_id: str, sender_session_id: Optional[str], recipient_id: str,
                            recipient_session_id: Optional[str], target_input: str, fingerprint: str,

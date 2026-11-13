@@ -626,22 +626,63 @@ def _deliver_root(root: Any, target_info: dict[str, Any], payload: dict[str, Any
                   tree_id: str, sender: dict[str, Any], target_text: str, text: str,
                   round_no: int) -> dict[str, Any]:
     mid = payload["message_id"]
-    if root is None:
+    root_sid = target_info.get("session_id") or (_root_session_id(root) if root is not None else None)
+    if not root_sid:
         return _reject(mid, "root_unavailable")
-    if not (getattr(root, "status", None) == "running" or getattr(root, "_current_turn_id", None)):
-        return _reject(mid, "target_idle")
-    row, why = collab.begin_inbox_message(
+    busy = root is not None and (getattr(root, "status", None) == "running"
+                                 or getattr(root, "_current_turn_id", None))
+    if busy:
+        # A root in a turn keeps the existing next-step inbox: one new user row at the next step
+        # boundary (or the bounded turn-end reopen), never an interrupting turn.
+        row, why = collab.begin_inbox_message(
+            db_path, tree_id, mid, sender_id=str(sender["id"]),
+            sender_session_id=sender.get("session_id"), recipient_id="lead",
+            recipient_session_id=root_sid, target_input=target_text,
+            fingerprint=_fingerprint(str(sender["id"]), target_text, text), round_no=round_no)
+        if row is None:
+            return (_duplicate_response(db_path, mid, str(sender["id"]), target_text, text)
+                    if why == "duplicate" else _reject(mid, _admission_reason(why)))
+        if not _enqueue(root, payload):
+            collab.mark_rejected(db_path, mid, "target_cancelled")
+            return _rejected_from_store(db_path, mid)
+        return _accepted_row(row)
+
+    # An idle root has no turn to drain an in-memory inbox. Admit through the native gateway route
+    # (the owning authority's FIFO), with the durable message row written first.
+    row, why = collab.begin_wake_message(
         db_path, tree_id, mid, sender_id=str(sender["id"]),
         sender_session_id=sender.get("session_id"), recipient_id="lead",
-        recipient_session_id=_root_session_id(root), target_input=target_text,
+        recipient_session_id=root_sid, target_input=target_text,
         fingerprint=_fingerprint(str(sender["id"]), target_text, text), round_no=round_no)
     if row is None:
         return (_duplicate_response(db_path, mid, str(sender["id"]), target_text, text)
                 if why == "duplicate" else _reject(mid, _admission_reason(why)))
-    if not _enqueue(root, payload):
-        collab.mark_rejected(db_path, mid, "target_cancelled")
+    from tools.delegate_tool_wake import cancel_root_wakes, request_root_wake, wake_header
+    profile = target_info.get("profile_key") or _profile_key(sender)
+    wake = request_root_wake(
+        root_session_id=str(root_sid), profile_key=profile,
+        text=wake_header(mid, str(sender["id"]), sender.get("name"), text),
+        message_id=mid, tree_id=tree_id)
+    if not wake.get("ok"):
+        reason = str(wake.get("reason") or "target_idle")
+        if wake.get("unknown"):
+            # The native admission may have committed after the producer stopped waiting. A
+            # rejected row would then be a run the user was told never happened.
+            collab.mark_needs_review(db_path, mid, reason)
+            return _accepted_row(collab.get_message(db_path, mid), reason)
+        collab.mark_rejected(db_path, mid, reason, wake.get("error"))
         return _rejected_from_store(db_path, mid)
-    return _accepted_row(row)
+    # A stop can land between the durable admission and the native wake commit. The stop path
+    # cancels queued agent-collab admissions; this re-check closes the newly-committed case.
+    current_tree = collab.tree(db_path, tree_id)
+    if current_tree is None or current_tree.get("state") != "active":
+        cancel_root_wakes(profile, str(root_sid), wake.get("admission_id"))
+        collab.mark_rejected(db_path, mid, "tree_stopped")
+        return _rejected_from_store(db_path, mid)
+    out = _accepted_row(row)
+    out["native_receipt"] = wake.get("admission_id")
+    out["delivery"] = "root_wake"
+    return out
 
 
 def _deliver_live(target_info: dict[str, Any], payload: dict[str, Any], db_path: str, tree_id: str,
@@ -766,6 +807,117 @@ def _admission_reason(why: Optional[str]) -> str:
     }.get(str(why), str(why or "rejected"))
 
 
+_ROOT_WAKE_IDS_ATTR = "_delegate_root_wake_ids"
+
+
+def refresh_root_wakes(agent: Any) -> int:
+    """Promote root-bound idle wakes to ``delivered`` only after the exact stored user row.
+
+    Called at the turn's step boundary. A row that never materialized keeps ``accepted`` (its
+    native wake may still be queued behind another turn); it is never inferred delivered.
+    """
+    if getattr(agent, "_subagent_id", None):
+        return 0
+    root_sid = getattr(agent, "session_id", None)
+    db_path = _store_path(agent)
+    if not isinstance(root_sid, str) or not root_sid or not db_path:
+        return 0
+    ids = getattr(agent, _ROOT_WAKE_IDS_ATTR, None)
+    if not isinstance(ids, list):
+        ids = []
+        setattr(agent, _ROOT_WAKE_IDS_ATTR, ids)
+    promoted = 0
+    for row in collab.pending_root_wakes(db_path, root_sid, states=("accepted",)):
+        mid = str(row.get("message_id") or "")
+        if not mid or not collab.message_materialized(db_path, row):
+            continue
+        if collab.mark_delivered(db_path, mid, root_sid):
+            _mark_entry(mid, state="delivered", delivery="root_wake")
+            promoted += 1
+        if mid not in ids:
+            ids.append(mid)
+    return promoted
+
+
+def _mark_root_wakes_processed(agent: Any, outcome: str) -> None:
+    ids = getattr(agent, _ROOT_WAKE_IDS_ATTR, None)
+    if not isinstance(ids, list) or not ids:
+        return
+    db_path = _store_path(agent)
+    if db_path:
+        for mid in list(ids):
+            try:
+                if collab.mark_processed(db_path, str(mid), outcome):
+                    _mark_entry(str(mid), state="processed", delivery="root_wake")
+            except collab.CollabStoreError:
+                logger.warning("root wake processed write failed for %s", mid, exc_info=True)
+    ids.clear()
+
+
+def note_user_stop(db_path: Optional[str], root_session_id: Optional[str],
+                   reason: str = "root_stopped", *, root_agent: Any = None) -> bool:
+    """Durable stop at the native stop admission, before the turn exits.
+
+    Safe to call for a session with no collaboration tree (no-op). It closes queued root work and
+    interrupts live members, so a crash after the Stop signal cannot leave an active tree behind.
+    """
+    root_sid = str(root_session_id or "")
+    if not db_path or not root_sid:
+        return False
+    try:
+        if collab.tree(db_path, root_sid) is None:
+            return False
+        collab.stop_tree(db_path, root_sid, reason)
+    except collab.CollabStoreError:
+        logger.warning("durable collaboration stop failed for %s", root_sid, exc_info=True)
+        return False
+    if root_agent is not None:
+        reject_undelivered_inbox(root_agent, "tree_stopped")
+    for record in _live_records().values():
+        if record.get("root_session_id") != root_sid:
+            continue
+        record["accepting_messages"] = False
+        member = record.get("agent")
+        if member is not None:
+            member._interrupt_requested = True
+            reject_undelivered_inbox(member, "tree_stopped")
+    return True
+
+
+def register_continuation_or_refuse(child: Any, parent_agent: Any, register: Any) -> bool:
+    """Register a cold continuation under the same tree lock stop takes.
+
+    A stop that committed first leaves the tree stopped; the continuation is rejected and never
+    registered (so no run can start). A stop that lands after registration sees the live member
+    and interrupts it. There is no window where a stopped tree gains an unregistered run.
+    """
+    meta = getattr(child, "_delegate_message_meta", None)
+    if not isinstance(meta, dict) or not meta.get("message_id"):
+        register()
+        return True
+    root_sid = (getattr(child, "_delegate_root_session_id", None)
+                or getattr(parent_agent, "session_id", None))
+    db_path = _store_path(parent_agent)
+    if not isinstance(root_sid, str) or not root_sid or not db_path:
+        register()
+        return True
+    mid = str(meta["message_id"])
+    with collab.tree_lock(root_sid):
+        try:
+            t = collab.tree(db_path, root_sid)
+        except collab.CollabStoreError:
+            t = None
+        if t is not None and t.get("state") != "active":
+            try:
+                collab.mark_rejected(db_path, mid, "tree_stopped")
+            except collab.CollabStoreError:
+                logger.warning("rejecting stopped continuation %s failed", mid, exc_info=True)
+            child._delegate_collab_refused = "tree_stopped"
+            return False
+        register()
+    return True
+
+
 # ── run boundaries ─────────────────────────────────────────────────────────
 
 def run_outcome(result: Any, agent: Any) -> str:
@@ -860,6 +1012,12 @@ def finish_collaboration_run(agent: Any, result: Any) -> None:
                 # The root's own next-step queue is closed too: a later step boundary in
                 # this process must not inject a message the durable tree already rejected.
                 reject_undelivered_inbox(agent, "tree_stopped")
+                # A wake admitted before this Stop must not run after it.
+                try:
+                    from tools.delegate_tool_wake import cancel_root_wakes
+                    cancel_root_wakes(_profile_key(agent), root_sid)
+                except Exception:  # health: allow BLE001 -- the durable stop already stands
+                    logger.debug("cancelling queued collaboration wakes failed", exc_info=True)
                 for record in _live_records().values():
                     if record.get("root_session_id") != root_sid:
                         continue
@@ -871,6 +1029,7 @@ def finish_collaboration_run(agent: Any, result: Any) -> None:
                         member._interrupt_requested = True
                         reject_undelivered_inbox(member, "tree_stopped")
     _mark_delivered_processed(agent, run_outcome(result, agent))
+    _mark_root_wakes_processed(agent, run_outcome(result, agent))
 
 
 def finish_message_run(db_path: Optional[str], message_id: Optional[str], delivered: bool,

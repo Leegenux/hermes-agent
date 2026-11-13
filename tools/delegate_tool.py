@@ -443,6 +443,17 @@ def _run_single_child(
             child, parent_agent, goal, owner_session_id=owner_session_id, owner_transport=owner_transport,
             owner_session_record=owner_session_record,
         )
+        _collab_refusal = getattr(child, "_delegate_collab_refused", None)
+        if isinstance(_collab_refusal, str) and _collab_refusal:
+            # The tree was stopped between the durable dispatch admission and registration. No
+            # model turn starts; the message row is already rejected ``tree_stopped``.
+            if child_pool is not None and leased_cred_id is not None:
+                child_pool.release_lease(leased_cred_id)
+            heartbeat.stop()
+            from tools.delegate_tool_resumable import release_unstarted
+            release_unstarted(child)
+            _close_child(child, "Failed to close refused collaboration continuation")
+            return _fabricated_entry(task_index, "error", str(_collab_refusal), child)
     except BaseException:
         # Nothing below runs, so a continued child's durable claim is handed back here.
         from tools.delegate_tool_resumable import release_unstarted

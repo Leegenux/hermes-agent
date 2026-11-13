@@ -501,10 +501,17 @@ def test_stopped_sibling_receives_the_message_through_true_continuation():
         wait_until(lambda: sent.get("state") == "accepted", what="cold send accepted")
         wait_until(lambda: len(b_model.builds) >= 2, what="continued B build")
         from tools.delegate_tool_messages import message_status
-        wait_until(lambda: message_status("msg-cold-stop-1")["state"] == "delivered",
-                   what="continued B delivery")
+        # A completed continuation is promoted delivered -> processed in its run-end
+        # finally. The process-local mirror is updated just before the durable write,
+        # so wait for the durable ``delivered_at`` itself; no row, no delivery.
+        from tools.delegate_tool_collab import get_message
+        wait_until(
+            lambda: (get_message(str(root._session_db.db_path), "msg-cold-stop-1") or {}).get("delivered_at"),
+            what="continued B delivery")
     assert sent["state"] == "accepted", sent
-    assert message_status("msg-cold-stop-1")["state"] == "delivered"
+    delivered_row = get_message(str(root._session_db.db_path), "msg-cold-stop-1")
+    assert delivered_row["delivered_at"] is not None, delivered_row
+    assert message_status("msg-cold-stop-1")["state"] in ("delivered", "processed")
     stored = root._session_db.get_messages_as_conversation(b_sess)
     assert any("wake for round two" in str(m.get("content")) and a_sid in str(m.get("content"))
                for m in stored)

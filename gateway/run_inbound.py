@@ -715,6 +715,9 @@ class GatewayInboundMixin(
         from gateway.session_persistence import authority_persistence
         from persistence.core.errors import AuthorityRefusal, StoreUnavailable
         ref = SessionRef(authority.profile_id, sid)
+        # A person's /stop or /new is terminal for this tree, including when the root is idle and
+        # there is no running generation to interrupt. Recorded before queued work is cancelled.
+        await authority.record_collab_stop(sid)
         actor = SessionActor('messaging-control', authority.profile_id,
                           frozenset({'session:submit', 'session:control'}), 'busy-command')
         if (store := authority_persistence(authority)) is None:

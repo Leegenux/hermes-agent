@@ -540,7 +540,10 @@ def test_idle_root_is_an_explicit_refusal_and_is_not_durably_accepted(tmp_path):
     out = json.loads(agent_message(target="lead", message="wake up", message_id="msg-idle-1",
                                    parent_agent=sender))
     assert out["state"] == "rejected" and out["reason"] == "target_idle", out
-    assert get_message(_db_path(root), "msg-idle-1") is None
+    # No gateway owns this test process: the durable row records the refused attempt explicitly,
+    # never an ``accepted`` message and never a queued continuation.
+    row = get_message(_db_path(root), "msg-idle-1")
+    assert row is not None and row["state"] == "rejected" and row["reason"] == "target_idle", row
 
 
 def test_a_running_root_consumes_a_child_message_without_a_new_turn(tmp_path):

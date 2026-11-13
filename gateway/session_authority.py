@@ -979,11 +979,50 @@ class SessionAuthority:
         self._schedule(ref)
         return self._receipt(row)
 
+    async def record_collab_stop(self, session_id, *, reason: str = "root_stopped") -> bool:
+        """A native explicit Stop admission -> durable collaboration stop before turn exit.
+
+        Called by ``interrupt`` (messaging and API stop, which never carries the gateway-shutdown
+        issuer) and by an idle messaging ``/stop``. No tree -> no-op. Queued native wakes are
+        cancelled after the durable stop, so a crash cannot leave a wake that runs later.
+        """
+        sid = str(session_id or "")
+        if not sid:
+            return False
+        root_agent = None
+        try:
+            if sid in self.sessions:
+                root_agent = self.agent(SessionRef(self.profile_id, sid))
+        except Exception:  # health: allow BLE001 -- inbox cleanup is best effort
+            root_agent = None
+        try:
+            from tools.delegate_tool_messages import note_user_stop
+            stopped = await asyncio.to_thread(
+                note_user_stop, str(self.db.db_path), sid, reason, root_agent=root_agent)
+        except Exception:  # health: allow BLE001 -- the native interrupt must still proceed
+            import logging
+            logging.getLogger(__name__).warning(
+                "durable collaboration stop failed for %s", sid, exc_info=True)
+            stopped = False
+        if stopped:
+            try:
+                from tools.delegate_tool_wake import cancel_root_wakes
+                await asyncio.to_thread(cancel_root_wakes, str(self.db.db_path), sid)
+            except Exception:  # health: allow BLE001 -- the durable stop already stands
+                import logging
+                logging.getLogger(__name__).warning(
+                    "cancelling queued collaboration wakes failed for %s", sid, exc_info=True)
+        return bool(stopped)
+
     async def interrupt(self, actor, ref, generation):
         self.authorize(actor, ref, 'session:control')
         handle = self._handle(ref)
         if handle.execution_generation != generation:
-            raise AuthorityRefusal('stale_generation')
+            raise RuntimeStoreError('stale_generation')
+        # Record the person's Stop durably at admission, before the turn can exit and before a
+        # queued wake can be claimed. Gateway shutdown never comes through here (it calls
+        # request_hard_interrupt with the shutdown issuer), so resumable work stays resumable.
+        await self.record_collab_stop(ref.session_id)
         live, agent = self.sessions[ref.session_id], None
         if handle.execution_state == 'running':
             # Latches are written under the lock adopt_agent takes on the executor thread, BEFORE the
