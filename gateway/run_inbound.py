@@ -707,6 +707,9 @@ class GatewayInboundMixin(
         authority = active_authority(self)
         sid = authority.logical_owner(self.session_store.peek_session_id(_quick_key)) if authority else None
         if not sid:
+            if authority is not None:
+                # The chat's first input, and a command's turn, not committed yet never commit.
+                authority.fence_route(_quick_key)
             return
         if sid not in authority.sessions:
             # The chat's first input, and a command's turn, not committed yet never commit. The
