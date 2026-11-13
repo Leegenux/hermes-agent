@@ -995,19 +995,39 @@ class SessionAuthority:
                 root_agent = self.agent(SessionRef(self.profile_id, sid))
         except Exception:  # health: allow BLE001 -- inbox cleanup is best effort
             root_agent = None
+        # Compression advances the live agent to a physical tip while this Stop names the FIFO's
+        # lineage root. A message admitted after the rotation registers its tree under the tip,
+        # so stopping only ``sid`` would leave the current tree active and a later message could
+        # resurrect work the person stopped. Close every tree in the lineage (and the tip).
+        tree_ids = [sid]
+        for attr in ("get_compression_lineage", "get_compression_tip"):
+            try:
+                value = getattr(self.db, attr)(sid)
+            except Exception:  # health: allow BLE001 -- the id itself is always tried
+                continue
+            values = value if isinstance(value, (list, tuple)) else [value]
+            for candidate in values:
+                if isinstance(candidate, str) and candidate and candidate not in tree_ids:
+                    tree_ids.append(candidate)
+        stopped = False
         try:
             from tools.delegate_tool_messages import note_user_stop
-            stopped = await asyncio.to_thread(
-                note_user_stop, str(self.db.db_path), sid, reason, root_agent=root_agent)
+            for tree_id in tree_ids:
+                if await asyncio.to_thread(
+                        note_user_stop, str(self.db.db_path), tree_id, reason,
+                        root_agent=root_agent):
+                    stopped = True
         except Exception:  # health: allow BLE001 -- the native interrupt must still proceed
             import logging
             logging.getLogger(__name__).warning(
                 "durable collaboration stop failed for %s", sid, exc_info=True)
-            stopped = False
         if stopped:
             try:
                 from tools.delegate_tool_wake import cancel_root_wakes
-                await asyncio.to_thread(cancel_root_wakes, str(self.db.db_path), sid)
+                # Admissions are keyed by the FIFO/lane identity; try each lineage id so a
+                # compressed root's queued wake is cancelled whatever id the caller held.
+                for tree_id in tree_ids:
+                    await asyncio.to_thread(cancel_root_wakes, str(self.db.db_path), tree_id)
             except Exception:  # health: allow BLE001 -- the durable stop already stands
                 import logging
                 logging.getLogger(__name__).warning(

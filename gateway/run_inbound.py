@@ -706,10 +706,15 @@ class GatewayInboundMixin(
         from gateway.session_authorities import active_authority
         authority = active_authority(self)
         sid = authority.logical_owner(self.session_store.peek_session_id(_quick_key)) if authority else None
-        if not sid or sid not in authority.sessions:
-            if authority is not None:
-                # The chat's first input, and a command's turn, not committed yet never commit.
-                authority.fence_route(_quick_key)
+        if not sid:
+            return
+        if sid not in authority.sessions:
+            # The chat's first input, and a command's turn, not committed yet never commit. The
+            # durable collaboration stop is still recorded: after a gateway restart the route is
+            # not mounted until a message arrives, and a person's Stop must not be forgotten just
+            # because no live generation exists to interrupt.
+            await authority.record_collab_stop(sid)
+            authority.fence_route(_quick_key)
             return
         from gateway.session_contract import SessionActor, SessionRef
         from gateway.session_persistence import authority_persistence

@@ -495,3 +495,65 @@ async def test_recovery_rejects_a_root_wake_under_a_stopped_tree(tmp_path, monke
         assert row["state"] == "rejected" and row["reason"] == "tree_stopped", row
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_idle_stop_closes_the_tree_after_root_compression(tmp_path, monkeypatch):
+    """A compressed root keeps the same admission identity; /stop must close that tree.
+
+    Compression advances the live agent to a physical tip while the authority's FIFO and
+    ``/stop`` resolve the lineage root. A tree registered under the tip (as a message from a
+    still-live child is) must still be closed by the person's Stop, otherwise a later message
+    resurrects work the user stopped.
+    """
+    import sqlite3
+
+    from tools.delegate_tool_collab import ensure_tree, tree
+
+    _runner, authority, ref, _actor, db = await _gateway(tmp_path, monkeypatch)
+    try:
+        tip = f"{ref.session_id}-c1"
+        db.create_session(tip, source="cli", parent_session_id=ref.session_id)
+        with sqlite3.connect(str(db.db_path)) as conn:
+            conn.execute("UPDATE sessions SET end_reason='compression' WHERE id=?",
+                         (ref.session_id,))
+        assert authority.logical_owner(tip) == ref.session_id
+
+        # The live root now carries the physical tip; the message path registers the tree there.
+        ensure_tree(str(db.db_path), tip, str(db.db_path), activate=True)
+        root = _root(ref, db, status="idle")
+        root.session_id = tip
+
+        # run_inbound /stop resolves the route's logical owner, exactly as production does.
+        assert await authority.record_collab_stop(ref.session_id) is True
+        assert tree(str(db.db_path), tip)["state"] == "stopped"
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_idle_stop_records_the_tree_before_a_restarted_route_is_mounted(tmp_path, monkeypatch):
+    """A /stop as the first message after a restart must still durably stop the tree.
+
+    The route is not mounted in ``authority.sessions`` until a message arrives; the idle stop
+    handler used to return after fencing the route, leaving a pre-restart tree active so a later
+    child message could wake work the person stopped.
+    """
+    from gateway.run_inbound import GatewayInboundMixin
+    from tools.delegate_tool_collab import ensure_tree, tree
+
+    _runner, authority, _ref, _actor, db = await _gateway(tmp_path, monkeypatch)
+    try:
+        sid = "unmounted-root-after-restart"
+        db.create_session(sid, source="cli")
+        ensure_tree(str(db.db_path), sid, str(db.db_path), activate=True)
+        assert sid not in authority.sessions
+
+        stub = SimpleNamespace(
+            session_store=SimpleNamespace(peek_session_id=lambda _key: sid),
+            session_authority=authority,
+        )
+        await GatewayInboundMixin._hm_stop_owner_turn(stub, "telegram:chat-1")
+        assert tree(str(db.db_path), sid)["state"] == "stopped"
+    finally:
+        db.close()

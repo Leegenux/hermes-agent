@@ -986,6 +986,27 @@ def _mark_delivered_processed(agent: Any, outcome: str) -> None:
     ids.clear()
 
 
+def _tree_scope_ids(sid: Any, agent: Any) -> list[str]:
+    """The tree ids a turn's root id can own: itself, its compression lineage and its tip.
+
+    Compression moves the live agent to a physical tip while durable tree/member rows keep the
+    id they were registered under. A Stop must close all of them, or a later message registered
+    after the rotation survives the person's Stop.
+    """
+    ids = [str(sid)]
+    db = getattr(agent, "_session_db", None)
+    for attr in ("get_compression_lineage", "get_compression_tip"):
+        try:
+            value = getattr(db, attr)(str(sid))
+        except Exception:  # health: allow BLE001 -- the id itself is always tried
+            continue
+        values = value if isinstance(value, (list, tuple)) else [value]
+        for candidate in values:
+            if isinstance(candidate, str) and candidate and candidate not in ids:
+                ids.append(candidate)
+    return ids
+
+
 def finish_collaboration_run(agent: Any, result: Any) -> None:
     """Single exit hook for every turn envelope.
 
@@ -1008,18 +1029,21 @@ def finish_collaboration_run(agent: Any, result: Any) -> None:
                 logger.info("collaboration tree %s kept active across a resumable gateway shutdown",
                             root_sid)
             else:
-                collab.stop_tree(db_path, root_sid, "root_stopped")
+                tree_ids = _tree_scope_ids(root_sid, agent)
+                for tree_id in tree_ids:
+                    collab.stop_tree(db_path, tree_id, "root_stopped")
                 # The root's own next-step queue is closed too: a later step boundary in
                 # this process must not inject a message the durable tree already rejected.
                 reject_undelivered_inbox(agent, "tree_stopped")
                 # A wake admitted before this Stop must not run after it.
                 try:
                     from tools.delegate_tool_wake import cancel_root_wakes
-                    cancel_root_wakes(_profile_key(agent), root_sid)
+                    for tree_id in tree_ids:
+                        cancel_root_wakes(_profile_key(agent), tree_id)
                 except Exception:  # health: allow BLE001 -- the durable stop already stands
                     logger.debug("cancelling queued collaboration wakes failed", exc_info=True)
                 for record in _live_records().values():
-                    if record.get("root_session_id") != root_sid:
+                    if record.get("root_session_id") not in tree_ids:
                         continue
                     record["accepting_messages"] = False
                     member = record.get("agent")
