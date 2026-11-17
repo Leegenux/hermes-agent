@@ -1656,10 +1656,12 @@ class EphemeralReply(str):
 
 
 def merge_pending_message_event(pending_messages: dict[str, MessageEvent], session_key: str,
-                                event: MessageEvent, *, merge_text: bool = False) -> None:
+                                event: MessageEvent, *, merge_text: bool = False,
+                                adapter_slot: bool = False) -> None:
     """Store or merge a pending event: photo bursts/albums merge into the queued event so the next
     turn sees the whole burst; with ``merge_text`` rapid TEXT follow-ups append instead of
     replace."""
+    from gateway.pending_trace import trace
     existing = pending_messages.get(session_key)
     if existing:
         existing_type = getattr(existing, "message_type", None)
@@ -1690,14 +1692,18 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
             for attr in ("_gateway_pending_stt_text", "_gateway_pending_stt_transcripts"):
                 if hasattr(existing, attr):
                     delattr(existing, attr)
+            trace('adapter_slot_merge' if adapter_slot else 'generic_pending_merge', session_key, event, producer='base.merge')
             return
         both_text = existing_type == MessageType.TEXT and event.message_type == MessageType.TEXT
         if merge_text and both_text:
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             existing.absorb_turn_input(event)
+            trace('adapter_slot_merge' if adapter_slot else 'generic_pending_merge', session_key, event, producer='base.merge')
             return
     pending_messages[session_key] = event
+    trace(('adapter_slot_replace' if existing else 'adapter_slot_set') if adapter_slot else
+          ('generic_pending_replace' if existing else 'generic_pending_set'), session_key, event, producer='base.merge')
 
 
 # Transient *connection* failures worth retrying. Plain/read/write "timeout" excluded on purpose:
@@ -3693,7 +3699,7 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
             if state is not None and not self._can_merge_text_debounce_events(state.event, event):
                 existing_pending = self._pending_messages.get(session_key)
                 if existing_pending is not None and self._can_merge_text_debounce_events(existing_pending, event):
-                    merge_pending_message_event(self._pending_messages, session_key, event, merge_text=True)
+                    merge_pending_message_event(self._pending_messages, session_key, event, merge_text=True, adapter_slot=True)
                 return
         now = time.monotonic()
         if state is None:
@@ -3739,7 +3745,7 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
         if pending is not None and not self._can_merge_text_debounce_events(pending, state.event):
             return False
         store.pop(session_key, None)
-        merge_pending_message_event(self._pending_messages, session_key, state.event, merge_text=True)
+        merge_pending_message_event(self._pending_messages, session_key, state.event, merge_text=True, adapter_slot=True)
         return True
 
     def _discard_text_debounce(self, session_key: str) -> None:
@@ -3775,7 +3781,10 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
             return False
         logger.warning("[%s] Healing stale session lock for %s (owner task done/absent)", self.name, session_key)
         self._active_sessions.pop(session_key, None)
-        self._pending_messages.pop(session_key, None)
+        pending = self._pending_messages.pop(session_key, None)
+        if pending is not None:
+            from gateway.pending_trace import trace
+            trace('adapter_stale_discard', session_key, pending, producer='base.stale_heal')
         self._requeue_counts.pop(session_key, None)
         self._session_tasks.pop(session_key, None)
         self._discard_text_debounce(session_key)
@@ -3832,7 +3841,10 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
                 logger.debug("[%s] Session cancellation raised while unwinding %s", self.name,
                              session_key, exc_info=True)
         if discard_pending:
-            self._pending_messages.pop(session_key, None)
+            pending = self._pending_messages.pop(session_key, None)
+            if pending is not None:
+                from gateway.pending_trace import trace
+                trace('adapter_cancel_discard', session_key, pending, producer='base.cancel')
             self._discard_text_debounce(session_key)
         if release_guard:
             self._release_session_guard(session_key)
@@ -3843,6 +3855,9 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
         spawn a fresh processing task for any follow-up queued meanwhile."""
         await self._flush_text_debounce_now(session_key)
         pending_event = self._pending_messages.pop(session_key, None)
+        if pending_event is not None:
+            from gateway.pending_trace import trace
+            trace('adapter_command_drain', session_key, pending_event, producer='base.command_drain')
         self._release_session_guard(session_key, guard=command_guard)
         if pending_event is not None:
             self._start_session_processing(pending_event, session_key)
@@ -3998,7 +4013,7 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
         # Photo bursts/albums: queue without interrupting; they run after the current task.
         if event.message_type == MessageType.PHOTO:
             logger.debug("[%s] Queuing photo follow-up for session %s without interrupt", self.name, session_key)
-            merge_pending_message_event(self._pending_messages, session_key, event)
+            merge_pending_message_event(self._pending_messages, session_key, event, adapter_slot=True)
             event._gateway_accepted = True
             return
         if self._is_queue_text_debounce_candidate(event):
@@ -4010,7 +4025,7 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
             logger.debug("[%s] New message while session %s is active — queuing follow-up "
                          "(no interrupt, will cascade after current turn)", self.name, session_key)
             merge_pending_message_event(self._pending_messages, session_key, event,
-                                        merge_text=event.message_type == MessageType.TEXT)
+                                        merge_text=event.message_type == MessageType.TEXT, adapter_slot=True)
             event._gateway_accepted = True
 
     def _get_human_delay(self) -> float:
@@ -4332,6 +4347,9 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
         drain task and leave it the guard. Nothing pending: release the guard only if we still own
         it."""
         late_pending = self._pending_messages.pop(session_key, None)
+        if late_pending is not None:
+            from gateway.pending_trace import trace
+            trace('adapter_finish_pop', session_key, late_pending, producer='base.finish')
         current_task = asyncio.current_task()
         if late_pending is not None:
             existing_task = self._session_tasks.get(session_key)
@@ -4342,6 +4360,8 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
                 # follow-up: prevents the create_task path from racing with itself across the
                 # in-band/finally boundary).
                 self._pending_messages[session_key] = late_pending
+                from gateway.pending_trace import trace
+                trace('pending_restore', session_key, late_pending, producer='base.finish')
             else:
                 logger.debug(
                     "[%s] Late-arrival pending message during cleanup — spawning drain task",
@@ -4447,6 +4467,8 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
                 delay = self._requeue_backoff_delay(session_key, pending_event, event)
                 if not delay:  # a backed-off event stays queued until the drain task wakes
                     self._pending_messages.pop(session_key)
+                from gateway.pending_trace import trace
+                trace('adapter_drain_deferred' if delay else 'adapter_drain', session_key, pending_event, generation=getattr(interrupt_event, '_hermes_run_generation', None), producer='base.process')
                 logger.debug("[%s] Processing queued follow-up message", self.name)
                 self._clear_session_guard(session_key)
                 await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=_typing_metadata, event=event)
@@ -4535,6 +4557,9 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
             await asyncio.sleep(delay)
             await self._flush_text_debounce_now(session_key)  # as every other task exit does
             pending_event = self._pending_messages.pop(session_key, None)
+            if pending_event is not None:
+                from gateway.pending_trace import trace
+                trace('adapter_delayed_drain_pop', session_key, pending_event, producer='base.delayed_drain')
             if pending_event is None:  # consumed elsewhere during the back-off
                 self._cleanup_finished_session_task(session_key, guard)
                 return
@@ -4591,6 +4616,9 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
             flush_pending_to_file(self._pending_messages, reason="adapter_shutdown")
         for state in self._text_debounce_store().values():
             state.cancel_timer()
+        from gateway.pending_trace import trace
+        for session_key, event in self._pending_messages.items():
+            trace('adapter_shutdown_clear', session_key, event, producer='base.shutdown')
         for bucket in (self._background_tasks, self._expected_cancelled_tasks, self._session_tasks,
                        self._pending_messages, self._active_sessions, self._requeue_counts,
                        self._text_debounce_store()):
@@ -4602,7 +4630,11 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
 
     def get_pending_message(self, session_key: str) -> Optional[MessageEvent]:
         """Get and clear any pending message for a session."""
-        return self._pending_messages.pop(session_key, None)
+        event = self._pending_messages.pop(session_key, None)
+        if event is not None:
+            from gateway.pending_trace import trace
+            trace('pending_pop', session_key, event, producer='base.get_pending')
+        return event
 
     def build_source(
         self, chat_id: str, chat_name: Optional[str] = None, chat_type: str = "dm",
