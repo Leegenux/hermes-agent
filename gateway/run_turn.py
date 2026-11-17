@@ -1106,6 +1106,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
         Created on the gateway loop thread (not run_sync's executor); an inactive consumer leaves
         the holder None so the whole-file fallback path runs."""
+        from gateway.completion_report_scope import completion_scope
+        if completion_scope.get() is not None:
+            return
         # Skip when streaming TTS already delivered audio for this turn (#60671).
         # This avoids a cross-scope NameError: the outer interrupt / finalisation paths reference the
         # consumer via ``streaming_tts_consumer_holder[0]``. Gates: voice input, auto-TTS enabled for this

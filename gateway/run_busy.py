@@ -833,10 +833,14 @@ class GatewayBusySessionMixin:
         to *event*, so the reply must quote it (#115001). Both redirect entry points (busy
         interrupt mode and the priority path) go through here.
         """
+        from gateway.completion_report_scope import redirect_instruction
+        text, report_scope = redirect_instruction(self, session_key, running_agent, text)
         if not self._try_agent_verb(running_agent, "redirect", text, session_key, event=event):
             return False
         from gateway.pending_trace import trace
         trace('busy_redirect', session_key, event, agent=running_agent, producer='runner_redirect', runner=self)
+        if report_scope is not None:
+            report_scope['redirected'] = True
         turn = self._fold_into_running_turn(running_agent, session_key, event)
         if turn is None:
             return True  # a newer turn already owns the slot; never re-anchor it

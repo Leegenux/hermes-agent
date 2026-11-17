@@ -3486,7 +3486,7 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
     @records_delivery
     async def _send_with_retry(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Any = None,
-        max_retries: int = 2, base_delay: float = 2.0) -> SendResult:
+        max_retries: int = 2, base_delay: float = 2.0, *, require_complete_text: bool = False) -> SendResult:
         """Send with exponential-backoff retry on transient network errors; permanent
         failures fall back to a plain-text send, exhausted retries notify the user."""
         async def _send(text: str) -> SendResult:
@@ -3599,6 +3599,11 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
         if self._is_partial_delivery(result):
             # Part of a split payload is already on screen; a plain-text re-send of the whole would duplicate it.
             logger.warning("[%s] Send failed after partial delivery: %s — not re-sending as plain text", self.name, error_str)
+            return result
+        if require_complete_text:
+            # Platform fallback can truncate (e.g. content[:3500]). A report's
+            # durable ACK covers the full prepared text, never that shorter body.
+            logger.warning("[%s] Complete report send failed; refusing lossy fallback: %s", self.name, error_str)
             return result
         logger.warning("[%s] Send failed: %s — trying plain-text fallback", self.name, error_str)
         fallback_result = await self._send_plain_fallback(chat_id, content, reply_to=reply_to, metadata=metadata)
@@ -4070,8 +4075,48 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
     async def _record_delivery_obligation(
         self, event: MessageEvent, session_key: str, text_content: str,
         delivery_adapter: "BasePlatformAdapter", is_ephemeral_response: bool) -> Optional[str]:
-        """Ledger a final before its send (``base_delivery_ledger.record_final_obligation``); the per-adapter seam."""
-        return await record_final_obligation(self, event, session_key, text_content, delivery_adapter, is_ephemeral_response)
+        """Ledger the final response BEFORE the send so a crash before platform ACK redelivers on
+        next boot; best-effort, skips slash-command and ephemeral replies. Returns the obligation id
+        or None."""
+        if is_ephemeral_response or str(event.text or "").lstrip().startswith(
+            ("/", self.typed_command_prefix or "!")):
+            return None
+        try:
+            from gateway.delivery_ledger import (
+                compute_obligation_id, ledger_enabled, mark_attempting, record_obligation)
+            if not await asyncio.to_thread(ledger_enabled):
+                return None
+            source = event.source
+            # ``ledger_message_id`` wins when set: a queued chain's final answers the last message
+            # of the chain, not the event that opened it (see ``MessageEvent.ledger_message_id``).
+            _ledger_id = getattr(event, "ledger_message_id", None)
+            if _ledger_id is None:
+                _ledger_id = getattr(event, "message_id", "")
+            obligation_id = compute_obligation_id(
+                session_key, str(_ledger_id or ""), text_content)
+            bind_options = {}
+            report_delivery = getattr(event, '_completion_report_delivery', None)
+            if report_delivery is not None:
+                from gateway.completion_report_delivery import bind_report_delivery
+                authority = report_delivery['authority']
+                def bind(conn):
+                    return bind_report_delivery(authority.db, epoch=authority.epoch,
+                        admission_id=report_delivery['admission_id'], report_ids=report_delivery['report_ids'],
+                        obligation_id=obligation_id, response=text_content, _conn=conn)
+                bind_options['_bind_on_conn'] = bind
+            await asyncio.to_thread(
+                record_obligation, obligation_id=obligation_id, session_key=session_key,
+                platform=str(getattr(source.platform, "value", source.platform)),
+                chat_id=source.chat_id, thread_id=getattr(source, "thread_id", None),
+                content=text_content,
+                adapter_profile=getattr(delivery_adapter, "_owner_profile", None), **bind_options)
+            await asyncio.to_thread(mark_attempting, obligation_id)
+            return obligation_id
+        except Exception:
+            logger.debug("delivery ledger record failed", exc_info=True)
+            if getattr(event, '_completion_report_delivery', None) is not None:
+                raise  # tracked reports require a durable, atomically bound row
+            return None
 
     async def _finalize_delivery_obligation(
         self, obligation_id: str, result: Any, event: MessageEvent,
@@ -4193,25 +4238,23 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
         supplies the source and the ledger identity (``ledger_message_id`` or ``message_id``).
         Returns the result with the adapter that sent it: that adapter owns ``result.message_id``
         (an ephemeral delete must go to the same transport)."""
-        async def _send(delivery_adapter: "BasePlatformAdapter", obligation_id: Optional[str]) -> SendResult:
-            logger.info("[%s] Sending response (%d chars) to %s", delivery_adapter.name,
-                        len(text_content), event.source.chat_id)
-            if obligation_id is not None:
-                await self._release_turn_marker(event)  # the ledger now owns the crash recovery
-            result = await delivery_adapter._send_with_retry(
-                chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=metadata)
-            stop_reply_clock(delivery_adapter, event.source.chat_id, result)
-            return result
-        return await ledger_bracket(self, event, session_key, text_content, _send,
-                                    is_ephemeral_response=is_ephemeral_response)
-
-    async def ledger_attempted_final(self, event: MessageEvent, session_key: str, response: str, *,
-                                     error: str) -> bool:
-        """A final already sent once whose outcome is unknown: ledger it as a failed row so the timed
-        redelivery sends it WITH the may-be-a-duplicate marker. True only when a row was saved."""
-        text = (await self._extract_response_content(
-            response, event, session_key, is_ephemeral_response=False)).text_content
-        return bool(text) and await ledger_attempted(self, event, session_key, text, error)
+        delivery_adapter = self._final_delivery_adapter(event.source)
+        logger.info("[%s] Sending response (%d chars) to %s", delivery_adapter.name,
+                    len(text_content), event.source.chat_id)
+        obligation_id = await self._record_delivery_obligation(
+            event, session_key, text_content, delivery_adapter, is_ephemeral_response)
+        report_delivery = getattr(event, '_completion_report_delivery', None)
+        if report_delivery is not None and obligation_id is None:
+            raise RuntimeError('report delivery binding failure: durable binding unavailable')
+        if obligation_id is not None:
+            await self._release_turn_marker(event)  # the ledger now owns the crash recovery
+        result = await delivery_adapter._send_with_retry(
+            chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=metadata,
+            **({'require_complete_text': True} if report_delivery is not None else {}))
+        stop_reply_clock(delivery_adapter, event.source.chat_id, result)
+        if obligation_id is not None:
+            await self._finalize_delivery_obligation(obligation_id, result, event, delivery_adapter)
+        return result, delivery_adapter
 
     async def _release_turn_marker(self, event: MessageEvent) -> None:
         """Clear the crash marker handed to this delivery lifecycle only once the final reply is ledgered or

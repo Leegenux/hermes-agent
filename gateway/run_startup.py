@@ -509,6 +509,9 @@ class GatewayStartupMixin:
                 # Adopted at boot inside its flood wait: its resume flag is cleared with the others, and
                 # the timer armed below sends it once the platform's deadline has passed.
                 continue
+            from gateway.delivery_ledger import report_dispatch_allowed
+            if not await asyncio.to_thread(report_dispatch_allowed, row['obligation_id']):
+                continue
             adapter = await self._obligation_adapter(row)
             if adapter is None:
                 continue

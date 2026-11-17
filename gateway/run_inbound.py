@@ -677,8 +677,7 @@ class GatewayInboundMixin(
             if _denied is not None:
                 return True, _denied
             if _cmd_def_inner.name in ("stop", "new"):
-                self._hm_drop_held_input(event)  # before the fence: a burst flushing later would pass it
-                await self._hm_stop_owner_turn(_quick_key)
+                await self._hm_stop_owner_turn(_quick_key, event=event)
             # Any recognized slash command dispatches per its declared busy_policy (dispatch /
             # interrupt_then_dispatch / reject). Unrecognized commands and plain text fall through.
             return True, await self._dispatch_busy_slash_command(event, _cmd_def_inner, _quick_key, source)
@@ -698,7 +697,7 @@ class GatewayInboundMixin(
         if (adapter := self._intake_adapter_for(event.source)) is not None:
             adapter._discard_text_debounce(adapter._event_session_key(event))
 
-    async def _hm_stop_owner_turn(self, _quick_key: str) -> None:
+    async def _hm_stop_owner_turn(self, _quick_key: str, *, event=None) -> None:
         """Messaging /stop and /new (busy, idle or confirmed) act on the authority's turn, as main
         cancelled the adapter task that ran it and dropped its pending slot. Cancels the still-queued
         ``messaging:*`` rows of this route's logical owner first (automation wakes, LOCAL/API input
@@ -712,14 +711,11 @@ class GatewayInboundMixin(
                 # The chat's first input, and a command's turn, not committed yet never commit.
                 authority.fence_route(_quick_key)
             return
-        if sid not in authority.sessions:
-            # The chat's first input, and a command's turn, not committed yet never commit. The
-            # durable collaboration stop is still recorded: after a gateway restart the route is
-            # not mounted until a message arrives, and a person's Stop must not be forgotten just
-            # because no live generation exists to interrupt.
-            await authority.record_collab_stop(sid)
-            authority.fence_route(_quick_key)
-            return
+        from gateway.session_report_controls import command_control_id, fence_reports
+        control_id = command_control_id(event) if event is not None else None
+        details = await fence_reports(authority, sid, control_id)
+        # The second entry (interrupt below, or slash dispatch) reuses this committed control.
+        control_id = details['control_id']
         from gateway.session_contract import SessionActor, SessionRef
         from gateway.session_persistence import authority_persistence
         from persistence.core.errors import AuthorityRefusal, StoreUnavailable
@@ -753,8 +749,8 @@ class GatewayInboundMixin(
         handle = authority._handle(ref)
         if handle.execution_state == 'running':
             # Settled meanwhile (stale_generation): there is no claimed turn left to stop.
-            with suppress(AuthorityRefusal):
-                await authority.interrupt(actor, ref, handle.execution_generation)
+            with suppress(RuntimeStoreError):
+                await authority.interrupt(actor, ref, handle.execution_generation, control_id=control_id)
 
     def _hm_in_telegram_grace(self, event: MessageEvent, source: SessionSource, _quick_key: str) -> bool:
         """A Telegram text or voice follow-up inside the post-start grace window (it waits, never interrupts).

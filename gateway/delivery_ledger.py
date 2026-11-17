@@ -244,15 +244,24 @@ def compute_obligation_id(session_key: str, message_ref: str, content: str) -> s
 
 
 def record_obligation(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
-                      thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None) -> None:
-    """Record a final response as owed to the platform (state='pending'); the store prunes old rows
-    in the same write."""
-    pid, started = _owner_stamp()
-    with _DB_LOCK, _store() as store:
-        store.coordination.record_delivery_obligation(
-            obligation_id=obligation_id, session_key=session_key, platform=platform, chat_id=chat_id,
-            thread_id=thread_id, content=content, adapter_profile=adapter_profile,
-            owner=OwnerStamp(pid=pid, started_at=started))
+                      thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None,
+                      _bind_on_conn=None) -> None:
+    """Record a final response as owed to the platform (state='pending')."""
+    now, (pid, started) = time.time(), _owner_stamp()
+    with _DB_LOCK, _transaction() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO delivery_obligations
+               (obligation_id, session_key, platform, chat_id, thread_id,
+                content, state, attempts, created_at, updated_at,
+                owner_pid, owner_started_at, adapter_profile)
+               VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)""",
+            (obligation_id, session_key, platform, str(chat_id), str(thread_id) if thread_id else None,
+             content, now, now, pid, started, str(adapter_profile).strip() if adapter_profile else "default"))
+        if _bind_on_conn is not None:
+            _bind_on_conn(conn)
+        # Same transaction, same connection: the cron ledgers prune this way too
+        # (cron/delivery_queue._prune_terminal_unlocked, cron/executions._prune_unlocked).
+        _prune_unlocked(conn, now)
 
 
 def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
@@ -266,6 +275,18 @@ def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: s
         store.coordination.record_crash_left_reply(
             obligation_id=obligation_id, session_key=session_key, platform=platform, chat_id=chat_id,
             thread_id=thread_id, content=content, since=since, adapter_profile=adapter_profile)
+
+
+def report_dispatch_allowed(obligation_id: str) -> bool:
+    """Ordinary replies are unchanged; stopped reports must not be recovered later."""
+    from gateway.completion_report_delivery import report_dispatch_allowed_on_conn
+    with _DB_LOCK, _transaction() as conn:
+        if report_dispatch_allowed_on_conn(conn, obligation_id):
+            return True
+        conn.execute("UPDATE delivery_obligations SET state='abandoned',updated_at=?,last_error=? "
+                     "WHERE obligation_id=? AND state!='delivered'",
+                     (time.time(), 'report stopped or no longer dispatchable', obligation_id))
+        return False
 
 
 def mark_attempting(obligation_id: str) -> None:
@@ -297,20 +318,32 @@ def release_runtime_claim(obligation_id: str, error: str = "") -> bool:
             obligation_id=obligation_id, error=error, owner=OwnerStamp(pid=pid, started_at=started))
 
 
-def _claimed_dict(row: ClaimedObligation) -> dict[str, Any]:
-    """Claimed-row dict handed back for redelivery. A marked row names its own cause: a flood row gets
-    FLOOD_MARKER, a runtime reconnect replay RECONNECTED_MARKER, and a boot-recovered crash keeps the
-    runner's restart marker default (no ``marker`` key). ``last_error`` is the row's pre-claim error,
-    carried so a runtime claim that is released unsent goes back to ``failed`` with the same error and
-    keeps its retry eligibility. An adopted flood row carries ``adopted`` and its ``not_before``."""
-    head = {"obligation_id": row.obligation_id, "session_key": row.session_key, "platform": row.platform,
-            "chat_id": row.chat_id, "thread_id": row.thread_id, "content": row.content}
-    if row.adopted:
-        return {**head, "profile": row.profile, "attempts": row.attempts, "adopted": True,
-                "not_before": row.not_before}
-    return {**head, "needs_marker": row.needs_marker, **({"marker": row.marker} if row.marker else {}),
-            "profile": row.profile, **({"runtime_recovery": True} if row.runtime_recovery else {}),
-            **({"last_error": row.last_error} if row.last_error else {}), "attempts": row.attempts}
+def _update_state(obligation_id: str, state: str, error: str = "") -> None:
+    with _DB_LOCK, _transaction() as conn:
+        conn.execute(
+            """UPDATE delivery_obligations
+               SET state=?, updated_at=?, last_error=?
+               WHERE obligation_id=?""",
+            (state, time.time(), error[:500] if error else None, obligation_id))
+        if state == 'delivered':
+            from gateway.completion_report_delivery import confirm_reports_for_delivery_on_conn
+            confirm_reports_for_delivery_on_conn(conn, obligation_id)
+
+
+def _claimed_row(oid, session_key, platform, chat_id, thread_id, content, attempts, profile, *,
+                 needs_marker: bool, runtime: bool = False, flood: bool = False,
+                 last_error: Optional[str] = None) -> dict[str, Any]:
+    """Claimed-row dict handed back for redelivery. A marked row names its own cause: ``flood`` (a reply
+    the rate limit refused, possibly after accepting part of it) gets FLOOD_MARKER at boot or at runtime, a
+    ``runtime`` reconnect replay gets RECONNECTED_MARKER, and a boot-recovered crash keeps the runner's
+    restart marker default. ``last_error`` is the row's pre-claim error, carried so a runtime claim that is
+    released unsent goes back to ``failed`` with the same error and keeps its retry eligibility."""
+    marker = FLOOD_MARKER if flood else (RECONNECTED_MARKER if runtime else None)
+    return {"obligation_id": oid, "session_key": session_key, "platform": platform, "chat_id": chat_id,
+            "thread_id": thread_id, "content": content, "needs_marker": needs_marker,
+            **({"marker": marker} if needs_marker and marker else {}), "profile": profile,
+            **({"runtime_recovery": True} if runtime else {}),
+            **({"last_error": last_error} if last_error else {}), "attempts": attempts + 1}
 
 
 def sweep_recoverable(now: Optional[float] = None, *, deliverable_platforms: Optional[set] = None,

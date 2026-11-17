@@ -289,6 +289,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
     # ── stream consumer / interim commentary wiring ─────────────────────────────────────────
 
     def _setup_stream_consumer(self, platform_key):
+        from gateway.completion_report_scope import completion_scope
+        if completion_scope.get() is not None:
+            return None, None, None, False
         ctx = self._ctx
         if ctx.mute_notification_reply:
             return None, None, None, False

@@ -890,6 +890,9 @@ class SessionAuthority:
         # the admission (native delivery, API/webhook/hosted waiters, ACP and viewer streams)
         # settles here, or a cancelled row that never reaches _drain blocks them forever.
         live = self.sessions[ref.session_id]
+        published = getattr(self, '_cancel_published', None)
+        if published is None:
+            published = self._cancel_published = set()
         with live.event_stream.lock:
             self._publish_pending(ref)
             running = live.event_stream.execution
@@ -897,8 +900,12 @@ class SessionAuthority:
             # completion is not attributed to the turn currently running ahead of it.
             live.event_stream.execution = {'authority_epoch': self.epoch, 'admission_id': admission_id}
             try:
-                live.event_stream.publish(ref.session_id, {
-                    'text': '', 'content': '', 'admission_id': admission_id, 'outcome': outcome})
+                if admission_id not in published:
+                    live.event_stream.publish(ref.session_id, {
+                        'text': '', 'content': '', 'admission_id': admission_id, 'outcome': outcome})
+                    # Publication and remaining observer cleanup have separate retry boundaries.
+                    # A later schedule failure must not emit this completion again.
+                    published.add(admission_id)
             finally:
                 live.event_stream.execution = running
         # Published once: a later exact retry re-collects media but never repeats the completion.
@@ -979,70 +986,13 @@ class SessionAuthority:
         self._schedule(ref)
         return self._receipt(row)
 
-    async def record_collab_stop(self, session_id, *, reason: str = "root_stopped") -> bool:
-        """A native explicit Stop admission -> durable collaboration stop before turn exit.
-
-        Called by ``interrupt`` (messaging and API stop, which never carries the gateway-shutdown
-        issuer) and by an idle messaging ``/stop``. No tree -> no-op. Queued native wakes are
-        cancelled after the durable stop, so a crash cannot leave a wake that runs later.
-        """
-        sid = str(session_id or "")
-        if not sid:
-            return False
-        root_agent = None
-        try:
-            if sid in self.sessions:
-                root_agent = self.agent(SessionRef(self.profile_id, sid))
-        except Exception:  # health: allow BLE001 -- inbox cleanup is best effort
-            root_agent = None
-        # Compression advances the live agent to a physical tip while this Stop names the FIFO's
-        # lineage root. A message admitted after the rotation registers its tree under the tip,
-        # so stopping only ``sid`` would leave the current tree active and a later message could
-        # resurrect work the person stopped. Close every tree in the lineage (and the tip).
-        tree_ids = [sid]
-        for attr in ("get_compression_lineage", "get_compression_tip"):
-            try:
-                value = getattr(self.db, attr)(sid)
-            except Exception:  # health: allow BLE001 -- the id itself is always tried
-                continue
-            values = value if isinstance(value, (list, tuple)) else [value]
-            for candidate in values:
-                if isinstance(candidate, str) and candidate and candidate not in tree_ids:
-                    tree_ids.append(candidate)
-        stopped = False
-        try:
-            from tools.delegate_tool_messages import note_user_stop
-            for tree_id in tree_ids:
-                if await asyncio.to_thread(
-                        note_user_stop, str(self.db.db_path), tree_id, reason,
-                        root_agent=root_agent):
-                    stopped = True
-        except Exception:  # health: allow BLE001 -- the native interrupt must still proceed
-            import logging
-            logging.getLogger(__name__).warning(
-                "durable collaboration stop failed for %s", sid, exc_info=True)
-        if stopped:
-            try:
-                from tools.delegate_tool_wake import cancel_root_wakes
-                # Admissions are keyed by the FIFO/lane identity; try each lineage id so a
-                # compressed root's queued wake is cancelled whatever id the caller held.
-                for tree_id in tree_ids:
-                    await asyncio.to_thread(cancel_root_wakes, str(self.db.db_path), tree_id)
-            except Exception:  # health: allow BLE001 -- the durable stop already stands
-                import logging
-                logging.getLogger(__name__).warning(
-                    "cancelling queued collaboration wakes failed for %s", sid, exc_info=True)
-        return bool(stopped)
-
-    async def interrupt(self, actor, ref, generation):
+    async def interrupt(self, actor, ref, generation, *, control_id=None):
         self.authorize(actor, ref, 'session:control')
         handle = self._handle(ref)
         if handle.execution_generation != generation:
             raise RuntimeStoreError('stale_generation')
-        # Record the person's Stop durably at admission, before the turn can exit and before a
-        # queued wake can be claimed. Gateway shutdown never comes through here (it calls
-        # request_hard_interrupt with the shutdown issuer), so resumable work stays resumable.
-        await self.record_collab_stop(ref.session_id)
+        from gateway.session_report_controls import fence_reports
+        await fence_reports(self, ref.session_id, control_id)
         live, agent = self.sessions[ref.session_id], None
         if handle.execution_state == 'running':
             # Latches are written under the lock adopt_agent takes on the executor thread, BEFORE the
