@@ -496,7 +496,7 @@ def tree_rounds_used(root):
 def test_root_interrupt_stops_the_tree_and_messages_cannot_resurrect_it(tmp_path):
     from tools.agent_messaging_tool import agent_message
     from tools.delegate_tool_collab import get_message, tree
-    from tools.delegate_tool_messages import finish_collaboration_run
+    from tools.delegate_tool_messages import note_user_stop
 
     root = _parent("root-stop", db=SessionDB(db_path=tmp_path / "state.db"))
     sender = _live_child(root, "sa-stop-a")
@@ -506,8 +506,7 @@ def test_root_interrupt_stops_the_tree_and_messages_cannot_resurrect_it(tmp_path
     assert first["state"] == "accepted", first
     assert target._delegate_inbox
 
-    root._interrupt_requested = True
-    finish_collaboration_run(root, {"completed": False})
+    assert note_user_stop(_db_path(root), root.session_id, root_agent=root)
     assert tree(_db_path(root), root.session_id)["state"] == "stopped"
     row = get_message(_db_path(root), "msg-stop-1")
     assert row["state"] == "rejected" and row["reason"] == "tree_stopped", row

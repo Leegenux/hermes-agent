@@ -321,6 +321,8 @@ def _stop_background_work() -> None:
     # Background subagents live in their own registry, not the process registry.
     n_async = view.active_delegations() if view is not None else _probe("tools.async_delegation", "active_count", 0)
     if not running and not n_async:
+        if view is not None:
+            view.kill_all(source='cli.stop')
         return _cp(f"  {_t('stop.none_running')}")
     if running:
         _cp(f"  {_t('stop.stopping', count=len(running))}")

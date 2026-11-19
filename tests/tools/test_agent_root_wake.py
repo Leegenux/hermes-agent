@@ -269,6 +269,30 @@ async def test_cross_profile_and_wrong_route_wake_are_denied(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_authority_turn_interrupt_and_messaging_stop_have_distinct_tree_scope(tmp_path, monkeypatch, explicit):
+    from tools.delegate_tool_collab import get_message, tree
+
+    runner, authority, ref, actor, db = await _gateway(tmp_path, monkeypatch)
+    root = _root(ref, db, status="idle")
+    child = _child(root)
+    try:
+        assert (await asyncio.to_thread(_send, child, "msg-admission"))["state"] == "accepted"
+        if explicit:
+            route = authority.sessions[ref.session_id].route
+            monkeypatch.setattr(runner.session_store, "peek_session_id", lambda _route: ref.session_id)
+            await runner._hm_stop_owner_turn(route)
+        else:
+            await authority.interrupt(actor, ref, authority._handle(ref).execution_generation)
+        row = get_message(str(db.db_path), "msg-admission")
+        assert tree(str(db.db_path), ref.session_id)["state"] == ("stopped" if explicit else "active")
+        assert row["state"] == ("rejected" if explicit else "accepted")
+        assert _root_wake_rows(authority, ref)[0]["status"] == ("terminal" if explicit else "queued")
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_idle_stop_cancels_the_queued_wake_and_cannot_resurrect(tmp_path, monkeypatch):
     from tools.delegate_tool_collab import get_message, tree
 
@@ -314,6 +338,7 @@ async def test_native_stop_is_durable_before_the_turn_exits(tmp_path, monkeypatc
         await authority.submit(actor, Submission("stop-before-exit", ref, {"text": "hold"}, "queue"))
         await async_wait_until(started.is_set, timeout=10, what="the root turn started")
         generation = authority._handle(ref).execution_generation
+        assert await authority.record_collab_stop(ref.session_id)
         await authority.interrupt(actor, ref, generation)
         # The turn has not returned; the stop is already durable.
         assert release.is_set() is False

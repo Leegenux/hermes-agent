@@ -1015,10 +1015,12 @@ class SessionAuthority:
         return self._receipt(row)
 
     async def record_collab_stop(self, session_id, *, reason: str = "root_stopped") -> bool:
+        return await asyncio.to_thread(self.record_collab_stop_sync, session_id, reason=reason)
+
+    def record_collab_stop_sync(self, session_id, *, reason: str = "root_stopped") -> bool:
         """A native explicit Stop admission -> durable collaboration stop before turn exit.
 
-        Called by ``interrupt`` (messaging and API stop, which never carries the gateway-shutdown
-        issuer) and by an idle messaging ``/stop``. No tree -> no-op. Queued native wakes are
+        Called by explicit session stop/reset admissions. No tree -> no-op. Queued native wakes are
         cancelled after the durable stop, so a crash cannot leave a wake that runs later.
         """
         sid = str(session_id or "")
@@ -1048,9 +1050,7 @@ class SessionAuthority:
         try:
             from tools.delegate_tool_messages import note_user_stop
             for tree_id in tree_ids:
-                if await asyncio.to_thread(
-                        note_user_stop, str(self.db.db_path), tree_id, reason,
-                        root_agent=root_agent):
+                if note_user_stop(str(self.db.db_path), tree_id, reason, root_agent=root_agent):
                     stopped = True
         except Exception:  # health: allow BLE001 -- the native interrupt must still proceed
             import logging
@@ -1062,7 +1062,7 @@ class SessionAuthority:
                 # Admissions are keyed by the FIFO/lane identity; try each lineage id so a
                 # compressed root's queued wake is cancelled whatever id the caller held.
                 for tree_id in tree_ids:
-                    await asyncio.to_thread(cancel_root_wakes, str(self.db.db_path), tree_id)
+                    cancel_root_wakes(str(self.db.db_path), tree_id)
             except Exception:  # health: allow BLE001 -- the durable stop already stands
                 import logging
                 logging.getLogger(__name__).warning(
@@ -1076,10 +1076,7 @@ class SessionAuthority:
             raise RuntimeStoreError('stale_generation')
         from gateway.session_report_controls import fence_reports
         await fence_reports(self, ref.session_id, control_id)
-        # Record the person's Stop durably at admission, before the turn can exit and before a
-        # queued wake can be claimed. Gateway shutdown never comes through here (it calls
-        # request_hard_interrupt with the shutdown issuer), so resumable work stays resumable.
-        await self.record_collab_stop(ref.session_id)
+
         live, agent = self.sessions[ref.session_id], None
         if handle.execution_state == 'running':
             # Latches are written under the lock adopt_agent takes on the executor thread, BEFORE the

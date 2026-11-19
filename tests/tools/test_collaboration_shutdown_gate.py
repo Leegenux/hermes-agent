@@ -131,6 +131,51 @@ def _send(root, sender, target: str, message_id: str, body: str = "queued") -> d
 
 # ── gate: explicit stop ────────────────────────────────────────────────────
 
+@pytest.mark.parametrize("hard", [False, True])
+def test_ordinary_turn_interrupt_preserves_tree_and_queued_message(tmp_path, hard):
+    from tools.delegate_tool_collab import get_message, tree
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    root = _native_root("root-ordinary", db)
+    sender = _live_child(root, "sa-ordinary-a")
+    target = _live_child(root, "sa-ordinary-b")
+    assert _send(root, sender, "sa-ordinary-b", "msg-ordinary")["state"] == "accepted"
+    root.interrupt("next message", hard_cancel=hard)
+    _finish_after_finalizer(root, _interrupt_reason(root))
+    assert tree(str(db.db_path), root.session_id)["state"] == "active"
+    assert get_message(str(db.db_path), "msg-ordinary")["state"] == "accepted"
+    assert not target._interrupt_requested
+    assert target._delegate_inbox
+    assert _send(root, sender, "sa-ordinary-b", "msg-next-turn")["state"] == "accepted"
+    root.interrupt("another message", hard_cancel=hard)
+    _finish_after_finalizer(root, _interrupt_reason(root))
+    assert tree(str(db.db_path), root.session_id)["state"] == "active"
+    assert get_message(str(db.db_path), "msg-next-turn")["state"] == "accepted"
+    db.close()
+
+
+@pytest.mark.parametrize("stop_first", [False, True])
+def test_explicit_stop_survives_ordinary_interrupt_in_either_order(tmp_path, stop_first):
+    from tools.delegate_tool_collab import get_message, tree
+    from tools.delegate_tool_messages import note_user_stop
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    root = _native_root("root-order-message", db)
+    sender = _live_child(root, "sa-order-a")
+    target = _live_child(root, "sa-order-b")
+    assert _send(root, sender, "sa-order-b", "msg-order")["state"] == "accepted"
+    if stop_first:
+        assert note_user_stop(str(db.db_path), root.session_id, root_agent=root)
+    root.interrupt("next message")
+    if not stop_first:
+        assert note_user_stop(str(db.db_path), root.session_id, root_agent=root)
+    _finish_after_finalizer(root, _interrupt_reason(root))
+    assert tree(str(db.db_path), root.session_id)["state"] == "stopped"
+    assert get_message(str(db.db_path), "msg-order")["state"] == "rejected"
+    assert target._interrupt_requested
+    db.close()
+
+
 def test_explicit_user_stop_still_stops_the_tree_after_the_finalizer_clears_the_flag(tmp_path):
     """Reading only ``_interrupt_requested`` at the hook never stops a user-stopped tree."""
     from agent.interrupt_compat import request_hard_interrupt
@@ -143,6 +188,8 @@ def test_explicit_user_stop_still_stops_the_tree_after_the_finalizer_clears_the_
     assert sent["state"] == "accepted", sent
 
     assert request_hard_interrupt(root, "Stop requested") is True
+    from tools.delegate_tool_messages import note_user_stop
+    assert note_user_stop(_db_path(root), root.session_id, root_agent=root)
     reason = _interrupt_reason(root)
     assert reason == "interrupted_during_api_call", reason
     _finish_after_finalizer(root, reason)
@@ -194,11 +241,14 @@ def test_an_explicit_stop_is_not_masked_by_a_concurrent_shutdown_in_either_order
         sender = _live_child(root, f"sa-{order}")
         _live_child(root, f"sa-{order}-b")
         assert _send(root, sender, f"sa-{order}-b", f"msg-{order}")["state"] == "accepted"
+        from tools.delegate_tool_messages import note_user_stop
         if order == "user-first":
             request_hard_interrupt(root, "Stop requested")
+            assert note_user_stop(_db_path(root), root.session_id, root_agent=root)
             request_hard_interrupt(root, "Gateway shutting down", tool_reason="gateway shutdown")
         else:
             request_hard_interrupt(root, "Gateway shutting down", tool_reason="gateway shutdown")
+            assert note_user_stop(_db_path(root), root.session_id, root_agent=root)
             request_hard_interrupt(root, "Stop requested")
         reason = _interrupt_reason(root)
         assert reason == "interrupted_during_api_call", (order, reason)
@@ -219,6 +269,8 @@ def test_a_stopped_root_cannot_consume_a_message_queued_before_the_stop(tmp_path
     assert root._delegate_inbox
 
     request_hard_interrupt(root, "Stop requested")
+    from tools.delegate_tool_messages import note_user_stop
+    assert note_user_stop(_db_path(root), root.session_id, root_agent=root)
     _finish_after_finalizer(root, _interrupt_reason(root))
 
     row = get_message(_db_path(root), "msg-own-1")
