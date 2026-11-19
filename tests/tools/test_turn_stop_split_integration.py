@@ -128,3 +128,28 @@ async def test_real_stop_and_turn_cancel_interleave_without_losing_stop(tmp_path
         if stop is not None:
             await stop
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_viewer_close_cancels_queued_root_wake_before_settling(tmp_path, monkeypatch):
+    from gateway import session_viewer_close
+    from tools.delegate_tool_collab import tree
+
+    _runner, authority, ref, _actor, db = await _gateway(tmp_path, monkeypatch)
+    root = _root(ref, db)
+    child = _child(root)
+    observed = []
+
+    async def observe_settlement(*args):
+        observed.append(_root_wake_rows(authority, ref)[0]["status"])
+
+    monkeypatch.setattr(session_viewer_close, "_store_and_settle", observe_settlement)
+    try:
+        assert (await asyncio.to_thread(_send, child, "msg-viewer-close"))["state"] == "accepted"
+        assert _root_wake_rows(authority, ref)[0]["status"] == "queued"
+        await session_viewer_close.close_viewer_session(authority, ref.session_id, "cli_close")
+        assert tree(str(db.db_path), ref.session_id)["state"] == "stopped"
+        assert child._interrupt_requested
+        assert observed == ["terminal"]
+    finally:
+        db.close()
