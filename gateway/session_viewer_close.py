@@ -87,12 +87,12 @@ async def close_viewer_session(authority, session_id, reason):
     for parent in parents:
         interrupt_for_session(session_key=route, parent_session_id=parent, reason=f'viewer_close:{reason}')
     authority.pending_closes[session_id] = close = _PendingClose(reason)
+    await _store_and_settle(authority, session_id, live, close)
     if reason not in ORPHAN_REASONS:
         from tools.delegate_tool_wake import cancel_root_wakes
-        # Yield only after close admission; the synchronous bridge cannot cancel on its own loop.
+        # Persist the close before yielding to this compensation; the bridge must run off-loop.
         for parent in parents:
             await asyncio.to_thread(cancel_root_wakes, str(authority.db.db_path), parent)
-    await _store_and_settle(authority, session_id, live, close)
 
 
 async def _store_and_settle(authority, session_id, live, close):

@@ -131,7 +131,7 @@ async def test_real_stop_and_turn_cancel_interleave_without_losing_stop(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_viewer_close_cancels_queued_root_wake_before_settling(tmp_path, monkeypatch):
+async def test_viewer_close_cancels_queued_root_wake(tmp_path, monkeypatch):
     from gateway import session_viewer_close
     from tools.delegate_tool_collab import tree
 
@@ -150,6 +150,47 @@ async def test_viewer_close_cancels_queued_root_wake_before_settling(tmp_path, m
         await session_viewer_close.close_viewer_session(authority, ref.session_id, "cli_close")
         assert tree(str(db.db_path), ref.session_id)["state"] == "stopped"
         assert child._interrupt_requested
-        assert observed == ["terminal"]
+        assert len(observed) == 1
+        assert _root_wake_rows(authority, ref)[0]["status"] == "terminal"
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_old_close_cannot_overwrite_new_close_while_cancelling_wakes(tmp_path, monkeypatch):
+    from gateway import session_viewer_close as closes
+    from tools import delegate_tool_wake
+
+    _runner, authority, ref, _actor, db = await _gateway(tmp_path, monkeypatch)
+    root = _root(ref, db)
+    child = _child(root)
+    loop = asyncio.get_running_loop()
+    newer = closes._PendingClose("tui_close")
+    replaced = threading.Event()
+
+    async def reattach_and_close_again():
+        # The real reattach clears pending; the next close installs and persists its own identity.
+        authority.pending_closes.pop(ref.session_id, None)
+        authority.pending_closes[ref.session_id] = newer
+        await asyncio.to_thread(closes._persist_close, authority, ref.session_id, newer.record)
+        replaced.set()
+
+    def cancel_with_newer_close(*args):
+        try:
+            if asyncio.get_running_loop() is loop:
+                return 0
+        except RuntimeError:
+            pass
+        if not replaced.is_set():
+            asyncio.run_coroutine_threadsafe(reattach_and_close_again(), loop).result(timeout=10)
+        return 0  # Keep the queued wake blocking the FIFO so neither close settles as idle.
+
+    monkeypatch.setattr(delegate_tool_wake, "cancel_root_wakes", cancel_with_newer_close)
+    try:
+        assert (await asyncio.to_thread(_send, child, "msg-pending-race"))["state"] == "accepted"
+        await closes.close_viewer_session(authority, ref.session_id, "cli_close")
+        assert replaced.is_set()
+        assert authority.pending_closes[ref.session_id] is newer
+        assert db.get_meta(closes.CLOSE_PREFIX + ref.session_id) == newer.record
     finally:
         db.close()
