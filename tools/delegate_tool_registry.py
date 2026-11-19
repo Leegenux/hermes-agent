@@ -121,17 +121,6 @@ def _resume_spec(record: dict[str, Any]) -> Optional[dict[str, Any]]:
         return None
     return {**build, "session_id": session_id, "model": record.get("model")}
 
-def _resume_spec(record: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Route, toolsets, goal/context (its system prompt), model and the session holding its transcript: what
-    action='continue' rebuilds a finished child from. None for children delegate_task did not build (no route
-    stamped by ``_build_children``) and for children without a session id."""
-    child = record.get("agent")
-    build = getattr(child, "_delegate_resume", None)
-    session_id = getattr(child, "session_id", None)
-    if not isinstance(build, dict) or "route" not in build or not isinstance(session_id, str) or not session_id:
-        return None
-    return {**build, "session_id": session_id, "model": record.get("model")}
-
 def _close_subagent_steering(subagent_id: str, agent: Any) -> Optional[str]:
     """Atomically close steer acceptance and drain its final durable artifact. ``steer_subagent`` holds the same
     registry lock through ``agent.steer``, so either acceptance wins and this drain sees its exact text, or closure

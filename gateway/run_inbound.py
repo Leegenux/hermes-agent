@@ -716,6 +716,14 @@ class GatewayInboundMixin(
         details = await fence_reports(authority, sid, control_id)
         # The second entry (interrupt below, or slash dispatch) reuses this committed control.
         control_id = details['control_id']
+        if sid not in authority.sessions:
+            # The chat's first input, and a command's turn, not committed yet never commit. The
+            # durable collaboration stop is still recorded: after a gateway restart the route is
+            # not mounted until a message arrives, and a person's Stop must not be forgotten just
+            # because no live generation exists to interrupt.
+            await authority.record_collab_stop(sid)
+            authority.fence_route(_quick_key)
+            return
         from gateway.session_contract import SessionActor, SessionRef
         from gateway.session_persistence import authority_persistence
         from persistence.core.errors import AuthorityRefusal, StoreUnavailable
@@ -1343,6 +1351,13 @@ class GatewayInboundMixin(
         _consumed, _consumer_reply = await self._hm_post_admission_consume(event, source, _quick_key)
         if _consumed:
             return True, _consumer_reply
+        owner = getattr(event, '_native_startup_owner', None)
+        if owner is not None:
+            from gateway.session_ingress import busy_acceptance
+            accepted = busy_acceptance.get()
+            if owner.previous is not None and not owner.previous.ready.done() and accepted is not None and not accepted.done():
+                accepted.set_result(None)  # its arrival position is fixed; durability still waits for commit
+            await owner.wait_previous(authority, _quick_key)
         if getattr(event, "_fifo_only", False) and event._stop_epoch != self._route_stop_epoch(_quick_key):
             return True, None  # a /stop or /new came after its command, as it clears the slot
         # A failed admit stays the authority's answer (refusal notice or turn error), never a

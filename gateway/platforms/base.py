@@ -3802,11 +3802,23 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
         (False)."""
         guard = interrupt_event or asyncio.Event()
         self._active_sessions[session_key] = guard
-        task = asyncio.create_task(self._process_message_background(event, session_key))
+        from gateway.session_authority import _arrival_epoch, capture_arrival_epoch
+        arrival = capture_arrival_epoch(self.gateway_runner, event.source, session_key)
+        from gateway.session_startup_owner import attach
+        owner = attach(self.gateway_runner, event, session_key)
+        token = _arrival_epoch.set(arrival)
+        try:
+            task = asyncio.create_task(self._process_message_background(event, session_key))
+        finally:
+            _arrival_epoch.reset(token)
         if not self._track_session_task(session_key, task):
+            if owner is not None:
+                owner.finish()
             self._session_tasks.pop(session_key, None)
             self._release_session_guard(session_key, guard=guard)
             return False
+        if owner is not None:
+            task.add_done_callback(lambda _task: owner.finish())
         return True
 
     def _track_session_task(self, session_key: str, task: Any) -> bool:

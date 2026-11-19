@@ -31,31 +31,8 @@ def _send_through_hooks(client, url: str, payload: dict):
     return request
 
 
-def _post_against(answers, payload, *, async_mode=False):
-    seen = []
-
-    def handle(request):
-        seen.append((request.headers.get("content-encoding"), request.content, request.headers.get("content-length")))
-        status, body = answers[len(seen) - 1]
-        return httpx.Response(status, json=body)
-
-    hooks = codex_request_compression_hooks(OFFICIAL, async_mode=async_mode)
-    assert hooks is not None
-    client = codex_zstd_replay_client_cls(async_mode)(event_hooks=hooks, transport=httpx.MockTransport(handle))
-    if not async_mode:
-        with client:
-            return client.post(f"{OFFICIAL}/responses", json=payload), seen
-
-    async def go():
-        async with client:
-            return await client.post(f"{OFFICIAL}/responses", json=payload)
-
-    return asyncio.run(go()), seen
-
-
-@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
-def test_official_codex_body_is_zstd_and_lossless_by_default(async_mode):
-    zstd = pytest.importorskip("compression.zstd")
+def test_official_codex_responses_body_is_zstd_and_lossless(monkeypatch):
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {"agent": {"codex_request_compression": True}})
     payload = {"model": "gpt-6.1-sol", "input": [{"role": "user", "content": "hi " * 500}]}
     response, seen = _post_against([(200, {"ok": True})], payload, async_mode=async_mode)
     assert response.status_code == 200

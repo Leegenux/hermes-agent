@@ -108,12 +108,13 @@ _PLAIN_BODY_EXT = "hermes_codex_plain_body"
 def codex_request_compression_hooks(base_url: str, *, async_mode: bool = False) -> dict[str, list] | None:
     """httpx ``event_hooks`` that zstd-compress Responses request bodies for the official Codex backend.
 
-    Parity with the official Codex client (zstd on ``/responses`` with ChatGPT auth, default since
-    openai/codex#10102). The backend rejects some valid frames with a bare 400 (#148898), so the
-    raw body rides along for :func:`codex_zstd_replay_client_cls` to resend once as plain JSON.
-    Uses the stdlib codec (Python 3.14+); custom endpoint URLs always get plain JSON.
+    Opt in via ``agent.codex_request_compression: true``. By default requests stay plain JSON.
+    Uses the stdlib codec (Python 3.14+); without it, or for other endpoints/proxies, bodies stay raw.
     """
     if not is_official_codex_base_url(base_url) or not _codex_compression_enabled():
+        return None
+    from hermes_cli.config import cfg_get, load_config_readonly
+    if cfg_get(load_config_readonly(), "agent", "codex_request_compression", default=False) is not True:
         return None
     try:
         from compression import zstd

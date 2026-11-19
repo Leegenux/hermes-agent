@@ -1,10 +1,9 @@
 """Per-chat gate for Telegram typing keep-alives.
 
 ``_keep_typing`` runs once per session, but Telegram meters per chat: every DM topic shares one
-chat id, so N active topics sent N ``sendChatAction`` calls per tick into one chat. A typing call
-stays quiet while that chat is in a flood window or its shared send+edit slot is taken, but never
-takes the slot itself: a held slot makes the stream skip its interim edits, so a typing tick that
-claimed it froze a group's streamed preview on its first chunk.
+chat id, so N active topics sent N ``sendChatAction`` calls per tick into one chat. Typing honors
+hard flood windows and briefly yields to send/edit pacing, but overdue work must not stay hidden.
+Typing never takes that slot itself: claiming it froze a group's streamed preview on its first chunk.
 """
 
 from __future__ import annotations
@@ -17,6 +16,7 @@ from typing import Any
 TYPING_CHAT_MIN_INTERVAL_SECS = 2.0
 TYPING_BUSY_CHAT_MIN_INTERVAL_SECS = 1.0
 TYPING_TOPIC_IDLE_SECS = 2.5
+TYPING_SOFT_SLOT_YIELD_SECS = 3.0
 
 
 def _typing_in_cooldown(adapter: Any, chat_id: Any) -> bool:
@@ -39,7 +39,10 @@ def _waiting_turn(adapter: Any, key: str, metadata, now: float) -> tuple[dict, s
     """
     queues: dict = adapter.__dict__.setdefault('_telegram_typing_waiters', {})
     for chat, waiting in list(queues.items()):
-        for topic, (seen, _served) in list(waiting.items()):
+        for topic, stamp in list(waiting.items()):
+            seen = stamp[0]
+            if len(stamp) == 2:  # Adapters may retain the previous gate's in-memory queue.
+                waiting[topic] = (*stamp, seen)
             topic_metadata = {'thread_id': topic} if topic is not None else None
             if now - seen > TYPING_TOPIC_IDLE_SECS or adapter.typing_is_paused(chat, topic_metadata):
                 waiting.pop(topic)
@@ -47,7 +50,9 @@ def _waiting_turn(adapter: Any, key: str, metadata, now: float) -> tuple[dict, s
             queues.pop(chat)
     topic = adapter._metadata_thread_id(metadata)
     waiting = queues.setdefault(key, {})
-    waiting[topic] = (now, waiting.get(topic, (now, float('-inf')))[1])
+    previous = waiting.get(topic, (now, float('-inf'), now))
+    first_seen = previous[2] if len(previous) > 2 else previous[0]
+    waiting[topic] = (now, previous[1], first_seen)
     return waiting, topic
 
 
@@ -76,16 +81,24 @@ def typing_may_fire(adapter: Any, chat_id: Any, metadata=None) -> bool:
     waiting, topic = _waiting_turn(adapter, key, metadata, now)
     if _typing_in_cooldown(adapter, chat_id) or adapter._send_flood_cooldown_remaining(chat_id) is not None:
         return False
-    if adapter._chat_outbound_slot_remaining(chat_id) > 0:
-        return False  # typing never holds the send/edit slot or delays a reply
     last: dict[str, float] = adapter.__dict__.setdefault('_telegram_typing_last_sent', {})
     # A fixed 2s/chat budget makes three active topics lapse (>6s each). Keep the usual
     # budget for one/two topics, but admit up to one action/s while three or more compete.
     interval = TYPING_BUSY_CHAT_MIN_INTERVAL_SECS if len(waiting) >= 3 else TYPING_CHAT_MIN_INTERVAL_SECS
-    first = min(waiting, key=lambda candidate: waiting[candidate][1])
+    # New work gets finite initial priority, not -inf forever: repeatedly opening
+    # short topics must not take every slot from a continuously working sibling.
+    first = min(waiting, key=lambda candidate: max(
+        waiting[candidate][1], waiting[candidate][2] - TYPING_SOFT_SLOT_YIELD_SECS))
     if now - last.get(key, float('-inf')) < interval or first != topic:
         return False
-    waiting[topic] = (now, now)
+    # Send/edit pacing is a soft courtesy, not a reason to hide work indefinitely.
+    # An initial pulse is prompt; an already-served topic yields for at most 3s.
+    # Fairness, chat typing rate and both hard cooldowns above still apply. Never
+    # reserve/reset the send/edit slot: that froze previews in upstream #152305.
+    if (adapter._chat_outbound_slot_remaining(chat_id) > 0
+            and now - waiting[topic][1] < TYPING_SOFT_SLOT_YIELD_SECS):
+        return False
+    waiting[topic] = (now, now, waiting[topic][2])
     for stale in [k for k, t in last.items() if now - t >= TYPING_CHAT_MIN_INTERVAL_SECS]:
         del last[stale]
     last[key] = now

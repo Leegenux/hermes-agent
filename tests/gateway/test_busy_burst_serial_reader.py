@@ -216,7 +216,20 @@ async def test_restart_waits_for_a_held_text_queued_behind_a_slow_capture(monkey
     runner._wire_adapter_handlers(adapter, busy_text_mode='queue')
     monkeypatch.setattr(runner, 'request_restart', lambda **kw: setattr(runner, '_draining', True))
 
+    from gateway.session_startup_owner import StartupOwner
+    b_entered = asyncio.Event()
+    b = MessageEvent(text='B', source=source, message_id='B')
+    real_wait = StartupOwner.wait_previous
+
+    async def observe_wait(self, authority, route):
+        if self is getattr(b, '_native_startup_owner', None):
+            assert self.previous is not None and not self.previous.ready.done()
+            b_entered.set()
+        return await real_wait(self, authority, route)
+    monkeypatch.setattr(StartupOwner, 'wait_previous', observe_wait)
+    executed = []
     async def turn(event, source, quick_key, run_generation):
+        executed.append(event.message_id)
         execution_result.get()['result'] = {'final_response': 'ok', 'messages': []}
         return 'ok'
     monkeypatch.setattr(runner, '_handle_message_with_agent', turn)
@@ -228,12 +241,13 @@ async def test_restart_waits_for_a_held_text_queued_behind_a_slow_capture(monkey
     try:
         await adapter.handle_message(video)
         assert await asyncio.to_thread(entered.wait, 5)
-        await adapter.handle_message(MessageEvent(text='B', source=source, message_id='B'))
+        await adapter.handle_message(b)
         restart = asyncio.create_task(adapter.handle_message(
             MessageEvent(text='/restart', source=source, message_id='R')))
-        await async_wait_until(lambda: any(entry[1] >= 2 for entry in authority._route_turns.values()),
-                               timeout=5, what='B queued behind the capturing V')
-        await asyncio.wait({restart}, timeout=2.0)  # a negative window: the restart must still wait here
+        await asyncio.wait_for(b_entered.wait(), 5)
+        done, _ = await asyncio.wait({restart}, timeout=2.0)
+        assert not done, 'restart passed an undurable B'
+        assert not runner._draining, 'restart closed admission before B committed'
     finally:
         release.set()
     await asyncio.wait_for(restart, 15)
@@ -249,7 +263,8 @@ async def test_restart_waits_for_a_held_text_queued_behind_a_slow_capture(monkey
     assert set((await recover_profile_native_sessions(runner, authority)).values()) <= {'ready'}
     await async_wait_until(lambda: all(row['status'] == 'terminal' for row in _rows(authority)), timeout=15,
                            what='both turns to run')
-    await asyncio.to_thread(runner.session_store.close_all_db_handles)
+    assert executed.count('B') == 1, executed
+    await asyncio.to_thread(authority.db.close)
 
 
 @pytest.mark.asyncio
@@ -262,8 +277,27 @@ async def test_restart_waits_for_a_direct_busy_input_queued_behind_a_slow_captur
     from gateway.session_runtime_workers import mutation_tasks
     adapter, source = _signal(monkeypatch)
     entered, release = _hold_capture(monkeypatch)
+    real_schedule = SessionAuthority._schedule
     monkeypatch.setattr(SessionAuthority, '_schedule', lambda self, ref: None)  # no drain: rows stay queued
+    from gateway.session_startup_owner import StartupOwner
+    b_entered = asyncio.Event()
+    b = MessageEvent(text='B', source=source, message_id='B')
+    real_wait = StartupOwner.wait_previous
+
+    async def observe_wait(self, authority, route):
+        if self is getattr(b, '_native_startup_owner', None):
+            assert self.previous is not None and not self.previous.ready.done()
+            b_entered.set()
+        return await real_wait(self, authority, route)
+    monkeypatch.setattr(StartupOwner, 'wait_previous', observe_wait)
+    executed = []
     runner = GatewayRunner(GatewayConfig())
+
+    async def turn(event, source, quick_key, run_generation):
+        executed.append(event.message_id)
+        execution_result.get()['result'] = {'final_response': 'ok', 'messages': []}
+        return 'ok'
+    monkeypatch.setattr(runner, '_handle_message_with_agent', turn)
 
     async def send(chat_id, content, reply_to=None, metadata=None):
         return SendResult(success=True, message_id='sent')
@@ -288,16 +322,25 @@ async def test_restart_waits_for_a_direct_busy_input_queued_behind_a_slow_captur
         await adapter.handle_message(MessageEvent(text='A', source=source, message_id='A', message_type=MessageType.VIDEO,
                                                   media_urls=[str(clip)], media_types=['video/mp4']))
         assert await asyncio.to_thread(entered.wait, 5)
-        await adapter.handle_message(MessageEvent(text='B', source=source, message_id='B'))
+        await adapter.handle_message(b)
         restart = asyncio.create_task(adapter.handle_message(MessageEvent(text='/restart', source=source,
                                                                            message_id='R')))
-        await async_wait_until(lambda: passed or authority._route_turns.get(key, (None, 0))[1] >= 2,
-                               what='B to queue behind the capture')
+        await asyncio.wait_for(b_entered.wait(), 5)
+        done, _ = await asyncio.wait({restart}, timeout=2.0)
+        assert not done, 'restart passed an undurable B'
+        assert not runner._draining, 'restart closed admission before B committed'
     finally:
         release.set()
     await asyncio.wait_for(restart, 10)
     try:
         assert passed == [['A', 'B']], passed
+        monkeypatch.setattr(SessionAuthority, '_schedule', real_schedule)
+        runner._draining = False
+        from gateway.run_runtime import recover_profile_native_sessions
+        assert set((await recover_profile_native_sessions(runner, authority)).values()) <= {'ready'}
+        await async_wait_until(lambda: len(_rows(authority)) == 2 and all(
+            row['status'] == 'terminal' for row in _rows(authority)), timeout=15)
+        assert executed.count('B') == 1, executed
     finally:
         runner._draining = False
         await adapter.cancel_background_tasks()

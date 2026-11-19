@@ -44,12 +44,18 @@ ALREADY_ADMITTED_REPLY = ('⚠️ Hermes already received a different message un
 
 async def admit_message(authority, event):
     from gateway.session_authority import messaging_admission
+    owner = getattr(event, '_native_startup_owner', None)
+    if owner is not None:
+        owner.admission_started = True
     accepted, committed = busy_acceptance.get(), busy_commit.get()
     busy_acceptance.set(None)  # the drain task this schedules must not inherit the busy caller's future
     busy_commit.set(None)
     ingress = messaging_admission.set(True if accepted is None else accepted)
     try:
-        receipt = await authority.admit_native(event)
+        if owner is None:
+            receipt = await authority.admit_native(event)
+        else:
+            receipt = await authority.admit_native(event, _startup_owner=owner)
         if committed is not None and not committed.done():
             committed.set_result(None)  # the row is durable (any status): a barrier may go on
     except AuthorityRefusal as exc:
@@ -81,6 +87,8 @@ async def admit_message(authority, event):
     finally:
         messaging_admission.reset(ingress)
     if receipt.status == 'terminal':
+        if owner is not None:
+            owner.finish()
         return None
     # Only the delivery waiter is process-local; execution reads the committed snapshot.
     authority.native_waiters.add(receipt.admission_id)
@@ -102,9 +110,13 @@ async def admit_message(authority, event):
             del authority.waiters[receipt.admission_id]
         if adopters.get(receipt.admission_id) is event:
             del adopters[receipt.admission_id]
+        if owner is not None:
+            owner.finish()
         return None if status == 'terminal' else pause_notice(authority, receipt.ref, 'unknown_execution')
     if accepted is not None and not accepted.done():
         accepted.set_result(None)
+    if owner is not None:
+        owner.finish()
     try:
         return await asyncio.shield(waiter)
     except AuthorityRefusal as exc:
@@ -573,6 +585,8 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
     # by its own send's result.
     event._producer_delivery = event._busy_observed = True
     delivery_event = replace(event, source=replace(event.source))
+    from gateway.session_startup_owner import attach
+    owner = attach(getattr(adapter, 'gateway_runner', None), event, session_key)
     accepted = asyncio.get_running_loop().create_future()
     committed = asyncio.get_running_loop().create_future()
 
@@ -601,10 +615,16 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
             await adapter._release_turn_marker(event)
             await _run_own_post_delivery(adapter, session_key, event)
 
+    from gateway.session_authority import _ArrivalEpoch, _arrival_epoch
+    arrival = _ArrivalEpoch(owner.authority, owner.route, owner.epoch) if owner is not None else None
+    arrival_token = _arrival_epoch.set(arrival)
     token, commit_token = busy_acceptance.set(accepted), busy_commit.set(committed)
     try:
         task = asyncio.create_task(observe())
+        if owner is not None:
+            task.add_done_callback(lambda _task: owner.finish())
     finally:
+        _arrival_epoch.reset(arrival_token)
         busy_acceptance.reset(token)
         busy_commit.reset(commit_token)
     adapter._background_tasks.add(task)

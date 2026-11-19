@@ -1372,6 +1372,17 @@ def _prepare_checkout_for_update(
             git_cmd, branch, current_branch, switch_branch=switch_branch,
             _windows_gateway_resume=_windows_gateway_resume)
 
+    # An exact no-move target needs no temporary stash (or later restore prompt).
+    # Do not widen this to ancestors, branch switches or forks: those can still
+    # move the checkout. Return a plan, not from the command, so repair/completion runs.
+    if not is_fork and (release_tag or in_place_update or current_branch == branch):
+        head_sha = _capture_head_sha(git_cmd, _m().PROJECT_ROOT)
+        if head_sha and head_sha == _resolved_commit(git_cmd, target_ref):
+            return _CheckoutPlan(
+                auto_stash_ref=None, commit_count=0, in_place_update=in_place_update,
+                parked_branch_switched=parked_branch_switched, prompt_for_restore=False,
+                switch_block_reason=switch_block_reason, upstream_checked=True)
+
     if not release_tag and not in_place_update and current_branch == "HEAD" != branch:
         print(f"  ⚠ Currently on detached HEAD — switching to {branch} for update...")
         # Before the stash: its refs/stash would contain HEAD until it is dropped.

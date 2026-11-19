@@ -131,8 +131,23 @@ def _ledger():
     from agent.runtime_session_store import WorkerPersistenceError, is_worker_process
     if is_worker_process():
         raise WorkerPersistenceError('worker_delegation_ledger_unavailable')
-    from persistence_assembly import open_persistence
-    return open_persistence(_scope())
+    return open_state_db(_db_path(), "state.db (async_delegation)")
+
+
+def open_state_db(path: Path, db_label: str) -> sqlite3.Connection:
+    """A short-lived writer connection to a profile's ``state.db`` that never resurrects a removed named profile
+    (#123265) and keeps the file and its sidecars owner-only (0600, as ``hermes_state.SessionDB`` does)."""
+    from hermes_cli.sqlite_util import open_db
+    from hermes_constants import mkdir_under_hermes_home
+    from hermes_state import _secure_state_db_files
+
+    mkdir_under_hermes_home(path.parent)
+    _secure_state_db_files(path, create_main=True)
+    # wal=False: SessionDB owns state.db's journal mode (_initialize_schema applies the barriers).
+    conn = open_db(path, db_label=db_label, busy_timeout_ms=10_000,
+                   wal=False, row_factory=None, initialize=_initialize_schema)
+    _secure_state_db_files(path)
+    return conn
 
 
 def _ledger_reader():
@@ -247,81 +262,57 @@ def recover_abandoned_delegations() -> int:
     alive = _owner_liveness()
     if alive is None:
         return 0
-    if not _ledger_exists():
-        return 0  # nothing to recover; a recovery must not create the ledger
-    from tools.delegate_tool_resumable import _limits, recovered_records, recovery_plan, subagent_recoveries
-    # Everything is read and built before the one recovery write (the plan's git probes first, holding no lock); a
-    # ledger with nothing abandoned is never opened for writing. The write lands each record and row only while it
-    # is still the one read here.
-    with _ledger_reader() as reader:
-        recovered = recovered_records(recovery_plan(reader.coordination.list_inflight_subagents(), alive))
-        recoveries, promised = _recoveries(reader.coordination, alive, recovered)
-    if not (recoveries or recovered):
-        return 0
-    with _DB_LOCK, _ledger() as store:
-        return store.coordination.recover_abandoned_delegations(
-            recoveries=recoveries, subagent_recoveries=subagent_recoveries(recovered, promised), limits=_limits())
-
-
-def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str, Any]) -> tuple[list[Any], set[str]]:
-    """``(recoveries, promised ids)``: the ``unknown`` outcome of every ``running`` unit whose owner
-    is gone, and the subagents among *recovered* the scheduler will report on (``boot_notice``)."""
-    from persistence import DelegationId
-    from persistence.authority.coordination import DelegationRecovery
-    from tools.delegate_tool_resumable import continuable_of
-    now = time.time()
-    records = {sid: record for sid, (record, _stopped) in recovered.items()}
-    recoveries, promised_ids = [], set()
-    for row in ledger.list_inflight_delegations():
-        if alive(row.owner_pid, row.owner_started_at):
-            continue
-        delegation_id, last_state = row.delegation_id, row.state
-        task = row.task if isinstance(row.task, dict) else {}
-        error = "Delegation owner exited before recording a terminal result; outcome unknown."
-        recovered_results = _recovered_results(task, row.result, error)
-        if recovered_results:
-            done = sum(1 for r in recovered_results if r.get("status") != "unknown")
-            error = (f"Delegation owner exited before the unit finished; {done}/{len(recovered_results)} child "
-                     "results were recorded and are included below, the rest are unknown.")
-        diagnostics = {"last_known_status": last_state, "task_transcripts": task.get("task_transcripts") or {}}
-        # Verbatim transcript tails + a git snapshot of the owner's cwd, so the parent can
-        # continue or re-dispatch from the event alone instead of opening files (#116000).
-        from tools.async_delegation_recovery_hints import git_state_hint, transcript_tails
-        if tails := transcript_tails(diagnostics["task_transcripts"]):
-            diagnostics["transcript_tails"] = tails
-        if hint := git_state_hint(task.get("owner_cwd")):
-            diagnostics["git_state_hint"] = hint
-        silent = False
-        if continuable := continuable_of(ledger, delegation_id, recovered):
-            diagnostics["resumable_subagent_ids"] = continuable
-            from tools.delegate_tool_auto_resume import boot_notice
-            notice, promised = boot_notice(continuable, records)
-            promised_ids.update(promised)
-            error += notice or (
-                " Its subagents can be continued on their own conversation and worktree: "
-                "delegate_task(action='continue', subagent_id=..., message=...); check git state and the "
-                "last tool before re-running side effects.")
-            n_tasks = len(task.get("task_indexes") or task.get("goals") or [0])
-            finished = any(r.get("status") != "unknown" for r in recovered_results or ())
-            silent = len(promised) >= n_tasks and not finished  # the scheduler reports each child: no wake
-            diagnostics.update({"waiting_to_resume": promised} if silent else {})
-        event = {
-            "type": "async_delegation", "delegation_id": delegation_id, "session_key": row.origin_session,
-            "origin_ui_session_id": row.origin_ui_session_id, "origin_session_id": row.origin_session_id or "",
-            "parent_session_id": row.parent_session_id, "goal": task.get("goal", ""), "goals": task.get("goals"),
-            "context": task.get("context"), "toolsets": task.get("toolsets"), "role": task.get("role"),
-            "model": task.get("model"), "is_batch": bool(task.get("is_batch")),
-            "status": "unknown", "summary": None, "error": error, **diagnostics,
-            **({"results": recovered_results} if recovered_results else {}),
-            "dispatched_at": row.dispatched_at, "completed_at": now,
-            **{k: task[k] for k in _ROUTING_KEYS if task.get(k)}}
-        result = {"status": "unknown", "summary": None, "error": event["error"], **diagnostics,
-                  **({"results": recovered_results} if recovered_results else {})}
-        event, result = redact_completion_event(event), redact_child_result(result)
-        recoveries.append(DelegationRecovery(
-            delegation_id=DelegationId(delegation_id), expected_state=last_state, expected_updated_at=row.updated_at,
-            completed_at=now, event=event, result=result, delivery="delivered" if silent else "pending"))
-    return recoveries, promised_ids
+    now, recovered = time.time(), 0
+    from tools.delegate_tool_resumable import plan_recovery, recover_abandoned
+    plan = plan_recovery(_db_path(), alive)  # its git probes run before the write lock below
+    with _DB_LOCK, _transaction() as conn:
+        resumable = recover_abandoned(conn, plan)
+        rows = conn.execute("""SELECT delegation_id, origin_session, origin_ui_session_id,
+                      parent_session_id, dispatched_at, owner_pid,
+                      owner_started_at, task_json, origin_session_id, result_json, state
+               FROM async_delegations WHERE state IN ('running','finalizing')""").fetchall()
+        for row in rows:
+            delegation_id, session_key, origin_ui, parent_id, dispatched_at, pid, started, task_json, origin_sid, result_json, last_state = row
+            if alive(pid, started):
+                continue
+            task = json.loads(task_json or "{}")
+            error = "Delegation owner exited before recording a terminal result; outcome unknown."
+            recovered_results = _recovered_results(task, result_json, error)
+            if recovered_results:
+                done = sum(1 for r in recovered_results if r.get("status") != "unknown")
+                error = (f"Delegation owner exited before the unit finished; {done}/{len(recovered_results)} child "
+                         "results were recorded and are included below, the rest are unknown.")
+            diagnostics = {"last_known_status": last_state, "task_transcripts": task.get("task_transcripts") or {}}
+            # Verbatim transcript tails + a git snapshot of the owner's cwd, so the parent can
+            # continue or re-dispatch from the event alone instead of opening files (#116000).
+            from tools.async_delegation_recovery_hints import git_state_hint, transcript_tails
+            if tails := transcript_tails(diagnostics["task_transcripts"]):
+                diagnostics["transcript_tails"] = tails
+            if hint := git_state_hint(task.get("owner_cwd")):
+                diagnostics["git_state_hint"] = hint
+            if continuable := resumable.get(delegation_id):
+                diagnostics["resumable_subagent_ids"] = continuable
+                error += (" Its subagents can be continued on their own conversation and worktree: "
+                          "delegate_task(action='continue', subagent_id=..., message=...); check git state and the "
+                          "last tool before re-running side effects.")
+            event = {
+                "type": "async_delegation", "delegation_id": delegation_id, "session_key": session_key,
+                "origin_ui_session_id": origin_ui, "origin_session_id": origin_sid or "",
+                "parent_session_id": parent_id, "goal": task.get("goal", ""), "goals": task.get("goals"),
+                "context": task.get("context"), "toolsets": task.get("toolsets"), "role": task.get("role"),
+                "model": task.get("model"), "is_batch": bool(task.get("is_batch")),
+                "status": "unknown", "summary": None, "error": error, **diagnostics,
+                **({"results": recovered_results} if recovered_results else {}),
+                "dispatched_at": dispatched_at, "completed_at": now,
+                **{k: task[k] for k in _ROUTING_KEYS if task.get(k)}}
+            result = {"status": "unknown", "summary": None, "error": event["error"], **diagnostics,
+                      **({"results": recovered_results} if recovered_results else {})}
+            event, result = redact_completion_event(event), redact_child_result(result)
+            conn.execute("""UPDATE async_delegations SET state='unknown', completed_at=?,
+                   updated_at=?, event_json=?, result_json=?, delivery_state='pending'
+                   WHERE delegation_id=?""", (now, now, json.dumps(event), json.dumps(result), delegation_id))
+            recovered += 1
+    return recovered
 
 
 def restore_undelivered_completions(target_queue) -> int:

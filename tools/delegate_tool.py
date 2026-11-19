@@ -239,7 +239,7 @@ def _build_child_agent(
     # action='continue' rebuilds a finished child under its own id and session (tools/delegate_tool_continue.py).
     subagent_id: Optional[str] = None,
     session_id: Optional[str] = None,
-    expect_endpoint: Optional[tuple] = None,  # the (provider, base_url) it first ran on; a different one refuses
+    expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses
 ):
     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
     inheritance so children can run on a different provider:model pair. ``profile_home`` builds (and later runs,
@@ -292,7 +292,7 @@ def _build_child_agent(
         )
         # An inherited route re-resolves from the parent, which may have switched provider since: its transcript
         # must not continue on another backend (or send another provider's key to its endpoint).
-        if expect_endpoint is not None and (rt["provider"], rt["base_url"]) != tuple(expect_endpoint):
+        if expect_endpoint is not None and endpoint_identity(rt["provider"], rt["base_url"]) != tuple(expect_endpoint):
             raise ValueError(
                 f"Subagent '{subagent_id}' ran on provider '{expect_endpoint[0]}', and its route now resolves to "
                 f"provider '{rt['provider']}' or a different endpoint (the parent switched since), so its "
@@ -436,7 +436,7 @@ def _run_single_child(
         child_pool, leased_cred_id = _lease_child_credential(child)
         # Heartbeat keeps the parent's _last_activity_ts moving so the gateway inactivity timeout doesn't fire while
         # the child works; once the child looks stale (see _HEARTBEAT_STALE_CYCLES_*) it also ends await_child's wait.
-        heartbeat = _Heartbeat(child, parent_agent, task_index)
+        heartbeat = _start_heartbeat(child, parent_agent, task_index)
         # TUI/RPC registry entry (kill/pause/status by subagent_id); None for test
         # doubles without a stable id. Unregistered in the finally block.
         _subagent_id = _register_child(

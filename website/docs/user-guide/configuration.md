@@ -1240,6 +1240,19 @@ auxiliary:
 The summary model **must** have a context window at least as large as your main agent model's. The compressor sends the full middle section of the conversation to the summary model — if that model's context window is smaller than the main model's, the summarization call will fail with a context length error. When this happens, the middle turns are **dropped without a summary**, losing conversation context silently. If you override the model, verify its context length meets or exceeds your main model's.
 :::
 
+## Codex request compression
+
+Official Codex Responses requests use plain JSON by default. Set the boolean
+`agent.codex_request_compression` to `true` to opt in to zstd request compression;
+Python 3.14 or newer with the stdlib zstd codec is required. Other providers,
+non-Responses requests, and requests that already have a Content-Encoding are
+not compressed by this hook. Existing clients read this setting when built.
+
+```yaml
+agent:
+  codex_request_compression: false
+```
+
 ## Gateway Turn Lease Timeout
 
 The gateway serializes turns by their resolved session ID so two routing keys

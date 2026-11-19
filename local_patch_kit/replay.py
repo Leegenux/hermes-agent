@@ -319,6 +319,12 @@ def replay(root, manifest, *, apply=False, workspace=None, all_conflicts=False):
                     if git(stage, 'apply', '--reverse', '--check', '-', data=chunk).returncode == 0:
                         states.append('present')
                         continue
+                    # New-file chunks can carry literal CRLF while the rehearsal tree is
+                    # normalized. Accept only the exact reconstructed registered bytes.
+                    if (_chunk_kind(chunk) == 'new_file' and original[p] is not None
+                            and original[p] == _new_file_target(chunk, p, workspace)):
+                        states.append('present')
+                        continue
                     check = git(stage, 'apply', '--check', '-', data=chunk)
                     if check.returncode:
                         diagnostic = _safe_diagnose(root, manifest, entry, p, chunk, check, original, workspace)

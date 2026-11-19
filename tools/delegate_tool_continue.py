@@ -5,8 +5,10 @@ home, toolsets, the goal/context its system prompt came from, model, session id,
 on, which the rebuild must resolve to again), its history is loaded from its saved transcript, and ``message`` is its
 next user turn. It keeps its subagent_id AND its session id (the transcript
 appends, like ``--resume``), and runs as a new one-task call through the normal delegate_task dispatch, so delivery,
-the stale monitor and restart recovery are the spawn path's. Process-local like the registry: a child evicted from
-the bounded record, or from before a restart, cannot be continued."""
+the stale monitor and restart recovery are the spawn path's. After a restart or crash the registry is empty and the
+durable record (``delegate_tool_resumable``) is the source: the route is re-resolved from the task's own routing
+request and must land on the same endpoint. Either way the child resumes in the cwd and worktree it stopped in.
+A continue is a normal dispatch: closed-chat refusal, capacity, depth and the spawn pause all apply."""
 
 from __future__ import annotations
 
@@ -39,6 +41,11 @@ def _claim_resume(sid: str, parent_agent: Any) -> tuple[Optional[dict[str, Any]]
     if record is None or not _owns_subagent_record(record, parent_agent):
         return None, _NOT_FOUND.format(sid=sid)
     with _active_subagents_lock:
+        if _recent_subagents.get(sid) is not record:
+            return None, _NOT_FOUND.format(sid=sid)
+        if record.get("state") != "resumable":
+            return None, (f"Subagent '{sid}' is still stopping: its previous run has not exited yet. "
+                          "Try again shortly; if this persists, spawn a new task.")
         spec = record.pop("resume", None)
     return (spec, None) if spec else (None, _NOT_FOUND.format(sid=sid))
 
@@ -81,7 +88,56 @@ def _refusal(parent_agent: Any) -> Optional[str]:
     if is_spawn_paused():
         return ("Delegation spawning is paused. Clear the pause via the TUI (`p` in /agents) or the "
                 "`delegation.pause` RPC before retrying.")
+    from tools.delegate_tool import _get_max_spawn_depth
+    depth, max_spawn = getattr(parent_agent, "_delegate_depth", 0), _get_max_spawn_depth()
+    if isinstance(depth, int) and depth >= max_spawn:  # the same limit a spawn from here hits
+        return f"Delegation depth limit reached (depth={depth}, max_spawn_depth={max_spawn})."
     return None
+
+
+def _durable_spec(sid: str, record: dict[str, Any], parent_agent: Any) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """A resume spec from the durable record: its route re-resolved from the task's own routing request."""
+    from tools.delegate_tool import _load_config
+    from tools.delegate_tool_routes import resolve_task_routes
+    request = record.get("route_request")
+    if not isinstance(request, dict) or not record.get("session_id"):
+        return None, (f"Subagent '{sid}' ran on a route that cannot be rebuilt after a restart. "
+                      "Spawn a new task instead.")
+    routes, err = resolve_task_routes([{"goal": record.get("goal"), **request}], _load_config(), parent_agent)
+    if err or not routes or routes[0].error:
+        return None, err or (routes[0].error if routes else "no route")
+    return {**record, "route": routes[0], "endpoint": tuple(record.get("endpoint") or ()) or None}, None
+
+
+def _claim(sid: str, parent_agent: Any) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[str]]:
+    """``(spec, durable_record, error)``: the in-process record while it is retained, else the durable one. The
+    durable claim is the single gate for both: a refusal there refuses the continue even when this caller holds the
+    in-process spec (a second continue that fell through to the row, or one from another process, owns it)."""
+    from tools.delegate_tool_resumable import claim as claim_durable
+    spec, err = _claim_resume(sid, parent_agent)
+    if spec is None and err != _NOT_FOUND.format(sid=sid):
+        return None, None, err
+    record, durable_err = claim_durable(parent_agent, sid)
+    if durable_err:  # the durable row is the one gate: another continue holds it (here or in another process)
+        if spec is not None:
+            _release_resume(sid, spec)
+        return None, None, durable_err
+    if spec is None and record is not None:
+        spec, err = _durable_spec(sid, record, parent_agent)
+        if spec is None:
+            from tools.delegate_tool_resumable import release
+            release(parent_agent, sid, record)
+            return None, None, err
+    return (spec, record, None) if spec else (None, None, err)
+
+
+def _segment_tip(db: Any, sid: str, session_id: str) -> str:
+    """The newest segment of the child's conversation: with ``compression.in_place: false`` a rotation after the
+    record was written moved the child on from *session_id* (``get_compression_tip`` skips delegate children)."""
+    if db is None:
+        return session_id
+    from tools.delegate_tool_sessions import stored_child_session
+    return stored_child_session(db, sid, [session_id]) or session_id
 
 
 def _start(
@@ -97,8 +153,9 @@ def _start(
     from tools.delegate_tool_dispatch import _Batch, _capture_origin, _run_batch
     from tools.delegation_live_log import create_live_transcripts
 
-    route, session_id = spec["route"], spec["session_id"]
+    route = spec["route"]
     with _transcript_store(parent_agent) as db:
+        session_id = _segment_tip(db, sid, spec["session_id"])
         history = db.get_messages_as_conversation(session_id, repair_alternation=True) if db is not None else []
         if not history:
             return None, f"Subagent '{sid}' has no saved transcript to continue from. Spawn a new task instead."
@@ -150,9 +207,9 @@ def continue_subagent(subagent_id: Optional[str], message: Optional[str], parent
     refusal = _refusal(parent_agent)
     if refusal:
         return tool_error(refusal)
-    spec, err = _claim_resume(sid, parent_agent)
+    spec, record, err = _claim(sid, parent_agent)
     if spec is None:
-        return tool_error(err)
+        return tool_error(err or _NOT_FOUND.format(sid=sid))
     try:
         result, err = _start(sid, text, spec, parent_agent, background, record, message_meta=message_meta)
     except Exception as exc:
@@ -160,5 +217,9 @@ def continue_subagent(subagent_id: Optional[str], message: Optional[str], parent
         result, err = None, f"Could not continue subagent '{sid}': {exc}"
     if result is None:
         _release_resume(sid, spec)
+        if record is not None:
+            from tools.delegate_tool_resumable import release
+            release(parent_agent, sid, record)
         return tool_error(err)
     return result
+

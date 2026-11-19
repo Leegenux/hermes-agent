@@ -7,6 +7,8 @@ Only the model is scripted: registry, child build, SessionDB, dispatch and compl
 
 import json
 import threading
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 import hermes_yaml as yaml
