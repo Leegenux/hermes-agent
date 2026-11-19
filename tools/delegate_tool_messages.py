@@ -939,30 +939,22 @@ def run_outcome(result: Any, agent: Any) -> str:
     return "completed"
 
 
-def gateway_shutdown_ended_turn(result: Any, agent: Any) -> bool:
-    """Whether this turn's recorded interrupt was the gateway's resumable shutdown.
+def system_interrupt_ended_turn(result: Any, agent: Any) -> bool:
+    """A system cancellation or shared-SID fork cannot stop the owning root's tree.
 
-    ``interrupt_issuer`` slugs the trusted ``tool_reason`` the gateway passes
-    (``gateway.run._INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN`` == ``interrupt_control._REASON_GATEWAY_SHUTDOWN``)
-    into ``interrupted_by_system(gateway_shutdown)`` / ``interrupted_during_api_call(gateway_shutdown)``.
-    A plain user stop has no issuer (``interrupted_by_user`` / ``interrupted_during_api_call``).
-
-    Attribution is per turn, never a process-global "shutdown seen once" flag: a user Stop that
-    lands before or after a concurrent shutdown keeps its own reason (native first-cause rules),
-    and a later turn cannot inherit it.
+    The recorded exit reason survives ``finalize_turn`` clearing interrupt flags. Before
+    finalization, reuse the native issuer classifier rather than a list of system reasons.
     """
-    reason = ""
-    if isinstance(result, dict):
-        reason = str(result.get("turn_exit_reason") or "")
-    if not reason:
-        reason = str(getattr(agent, "_tool_interrupt_reason", None) or "")
-    if not reason:
-        return False
-    if reason == "gateway shutdown":
+    origin = getattr(agent, "_turn_origin", None)
+    if isinstance(origin, str) and origin:
         return True
-    if reason.startswith(("interrupted_by_system(", "interrupted_during_api_call(")):
-        return "gateway_shutdown" in reason
-    return False
+    reason = str(result.get("turn_exit_reason") or "") if isinstance(result, dict) else ""
+    if reason:
+        return reason == "gateway shutdown" or reason.startswith((
+            "interrupted_by_system(", "interrupted_during_api_call("))
+    from agent.interrupt_control import interrupt_issuer
+    return (isinstance(getattr(agent, "_tool_interrupt_reason", None), str)
+            and interrupt_issuer(agent) is not None)
 
 
 def _turn_was_interrupted(result: Any, agent: Any) -> bool:
@@ -1011,9 +1003,8 @@ def finish_collaboration_run(agent: Any, result: Any) -> None:
     """Single exit hook for every turn envelope.
 
     A root whose turn was a USER interruption closes its tree: queued work is rejected and
-    later sends/recovery cannot resurrect it. A gateway shutdown is the opposite case — the
-    native lifecycle marks its children resumable, so the tree must stay recoverable rather
-    than be durably stopped by a stop that no person asked for. Messages this run delivered
+    later sends/recovery cannot resurrect it. System cancellation and shared-SID fork exits
+    do not stop the owning tree; gateway shutdown remains recoverable. Messages this run delivered
     are ``processed`` (the run consumed them); an outcome is recorded, not a success claim.
     """
     db_path = _store_path(agent)
@@ -1022,11 +1013,10 @@ def finish_collaboration_run(agent: Any, result: Any) -> None:
     if not getattr(agent, "_subagent_id", None) and _turn_was_interrupted(result, agent):
         root_sid = getattr(agent, "session_id", None)
         if isinstance(root_sid, str) and root_sid:
-            if gateway_shutdown_ended_turn(result, agent):
-                # Resumable shutdown: the child records and this tree stay recoverable. A
-                # message row admitted before the shutdown stays accepted; it is NOT a
-                # replayable body, so restart recovery still rejects it as undelivered.
-                logger.info("collaboration tree %s kept active across a resumable gateway shutdown",
+            if system_interrupt_ended_turn(result, agent):
+                # A system/fork exit is not a request to stop independent owned work.
+                # Gateway shutdown also keeps children recoverable through native lifecycle.
+                logger.info("collaboration tree %s kept active after a system cancellation or fork exit",
                             root_sid)
             else:
                 tree_ids = _tree_scope_ids(root_sid, agent)

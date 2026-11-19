@@ -296,3 +296,60 @@ def test_a_message_rejected_by_a_concurrent_stop_is_never_dispatched(tmp_path):
     assert out["state"] == "rejected" and out["reason"] == "tree_stopped", out
     row = collab.get_message(str(db_path), "msg-dispatch-race")
     assert row["state"] == "rejected" and row["reason"] == "tree_stopped", row
+
+
+@pytest.mark.parametrize("tool_reason", ["background review superseded", "liveness watchdog"])
+@pytest.mark.parametrize("envelope", ["api-finalized", "preflight-finalized", "pending"])
+def test_system_cancellation_keeps_the_tree_and_queued_work(tmp_path, tool_reason, envelope):
+    """System cancellation ends its turn, not the independent work sharing its root SID."""
+    from agent.interrupt_compat import request_hard_interrupt
+    from agent.interrupt_control import interrupt_issuer
+    from tools.delegate_tool_collab import get_message, tree
+    from tools.delegate_tool_messages import finish_collaboration_run
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    try:
+        root = _native_root("root-system-cancel", db)
+        sender = _live_child(root, "sa-system-a")
+        target = _live_child(root, "sa-system-b")
+        assert _send(root, sender, "sa-system-b", "msg-system")["state"] == "accepted"
+        assert request_hard_interrupt(root, "System cancellation", tool_reason=tool_reason)
+        result = {"completed": False, "interrupted": True}
+        if envelope != "pending":
+            reason = (_interrupt_reason(root) if envelope == "api-finalized"
+                      else f"interrupted_by_system({interrupt_issuer(root)})")
+            result["turn_exit_reason"] = reason
+            root.clear_interrupt()
+        finish_collaboration_run(root, result)
+
+        assert tree(str(db.db_path), root.session_id)["state"] == "active"
+        row = get_message(str(db.db_path), "msg-system")
+        assert row["state"] == "accepted" and row["reason"] is None, row
+        assert target._interrupt_requested is False
+        assert target._delegate_inbox
+        assert _send(root, sender, "sa-system-b", "msg-system-next")["state"] == "accepted"
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("origin", ["background_review", "side_question"])
+def test_a_fork_sharing_the_root_sid_cannot_stop_the_tree(tmp_path, origin):
+    """A fork is not the root owner, even if its own cancellation has user-stop wording."""
+    from agent.interrupt_compat import request_hard_interrupt
+    from tools.delegate_tool_collab import get_message, tree
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    try:
+        fork = _native_root("root-shared-fork", db)
+        fork._turn_origin = origin
+        sender = _live_child(fork, "sa-fork-a")
+        target = _live_child(fork, "sa-fork-b")
+        assert _send(fork, sender, "sa-fork-b", "msg-fork")["state"] == "accepted"
+        assert request_hard_interrupt(fork, "Stop the fork only")
+        _finish_after_finalizer(fork, _interrupt_reason(fork))
+
+        assert tree(str(db.db_path), fork.session_id)["state"] == "active"
+        assert get_message(str(db.db_path), "msg-fork")["state"] == "accepted"
+        assert target._interrupt_requested is False
+    finally:
+        db.close()
