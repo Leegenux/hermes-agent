@@ -52,13 +52,17 @@ def _guard_agent_created_enabled() -> bool:
 
 
 def _scan_required() -> bool:
+    """Opt-in for foreground writes, always on for the background-review fork: the fork's whitelist
+    is memory+skills, so the terminal() rationale for the opt-in does not apply to it."""
     return _guard_agent_created_enabled() or _background_origin()
 
 
 def _security_scan_skill(skill_dir: Path, baseline: Optional[Counter] = None,
-                         files: Optional[list[Path]] = None, *, fail_closed: bool = False) -> Optional[str]:
-    """Scan staged changes and block new findings or an unavailable required scanner."""
-    if not (fail_closed or _scan_required()):
+                         files: Optional[list[Path]] = None) -> Optional[str]:
+    """Post-write scan; error string if blocked, else None. An "ask" verdict
+    (dangerous findings) is surfaced as an error so the agent can retry without them.
+    With a *baseline* (taken over *files*), only findings absent from it count."""
+    if not _scan_required():
         return None
     try:
         result = scan_skill(skill_dir, source="agent-created", files=files)
@@ -261,9 +265,6 @@ def _find_skill(name: str) -> Optional[dict[str, Any]]:
     nothing: like skill_view's same-tier collision refusal, refusing to guess beats
     silently mutating the wrong skill; the directory name still resolves."""
     from agent.skill_utils import get_all_skills_dirs
-    from agent.background_review_capacity_sources import find_scoped_capacity_skill
-    if capacity_skill := find_scoped_capacity_skill(name):
-        return capacity_skill
     local_root = None
     if "/" in name or "\\" in name:
         try:
@@ -692,10 +693,6 @@ def _run_write_gate(build_staging):
 
 def _apply_skill_write_gate(action, name, **payload_kwargs):
     """Flat-shape gate: stage the full kwargs so approval can replay them; bypassed during replay."""
-    from agent.background_review_capacity_skill_drafts import stage_skill_capacity
-    capacity = stage_skill_capacity({'action': action, 'name': name, **payload_kwargs})
-    if capacity is not None:
-        return capacity
     if action not in _ACTION_HANDLERS or _skill_gate_bypass.get():
         return None
     def _staging(wa):
@@ -720,10 +717,11 @@ def _skill_manage_from(payload: dict[str, Any], **extra) -> str:
 
 
 def apply_skill_pending(payload: dict[str, Any], origin: str = "foreground") -> str:
-    """Replay a staged skill write, bypassing the gate (the /skills approve handler)."""
-    if payload.get('_native_capacity_draft'):
-        return json.dumps({'success': False, 'error':
-                           'Unreviewed capacity draft cannot use ordinary skill approval.'})
+    """Replay a staged skill write, bypassing the gate (the /skills approve handler). A write the
+    background-review fork staged keeps its mandatory scan; only the scan, not the fork's other
+    guards, follows it, since the approving user has not skill_view'd the target."""
+    if "_native_capacity_draft" in payload:
+        return json.dumps({"success": False, "error": "Archived capacity draft requires offline recovery."})
     from tools.skill_provenance import BACKGROUND_REVIEW
     token = _skill_gate_bypass.set(True)
     bg_token = _replaying_background_write.set(origin == BACKGROUND_REVIEW)
