@@ -39,6 +39,7 @@ def load_manifest(manifest):
     if spec.get('version') != 1:
         raise ValueError('unsupported manifest version')
     entries, seen, owned = [], set(), set()
+    pending = []
     for entry in spec['entries']:
         name = entry['id']
         if name in seen or not set(entry.get('depends_on', [])).issubset(seen):
@@ -54,13 +55,22 @@ def load_manifest(manifest):
             raise ValueError('patch hash mismatch: ' + name)
         chunks = re.split(rb'(?=^diff --git )', data, flags=re.MULTILINE)
         chunks = [x for x in chunks if x.strip()]
+        if not chunks or len(chunks) != len(paths):
+            raise ValueError('invalid single-file patch: ' + name)
+        pending.append((entry, chunks, paths))
+    # Git reports paths in input order. Check every header against its own record
+    # and the owning manifest entry, with one Git startup for the whole inventory.
+    data = b''.join(chunk for _, chunks, _ in pending for chunk in chunks)
+    result = subprocess.run(['git', 'apply', '--numstat', '-z', '-'], input=data, capture_output=True, check=False)
+    records = result.stdout.split(b'\0')
+    if data and (result.returncode or len(records) != len(owned) + 1 or records[-1]):
+        raise ValueError('invalid single-file patch in inventory')
+    records = iter(records)
+    for entry, chunks, paths in pending:
+        name = entry['id']
         found = []
         for chunk in chunks:
-            result = subprocess.run(['git', 'apply', '--numstat', '-z', '-'], input=chunk, capture_output=True, check=False)
-            records = result.stdout.split(b'\0')
-            if result.returncode or len(records) != 2:
-                raise ValueError('invalid single-file patch: ' + name)
-            path = safe_path(records[0].split(b'\t', 2)[2].decode('utf-8'))
+            path = safe_path(next(records).split(b'\t', 2)[2].decode('utf-8'))
             # No mode changes, binary payloads, renames or deletions: those require explicit support.
             if (not chunk.startswith(b'diff --git a/' + path.encode() + b' b/' + path.encode() + b'\n')
                     or re.search(rb'^(?:GIT binary patch|deleted file mode [0-7]+|new mode [0-7]+|old mode [0-7]+|new file mode 120000)$',
@@ -282,6 +292,29 @@ def atomic_write(path, data):
             os.unlink(tmp)
 
 
+def _batch_rehearse(stage, chunks, states):
+    """Disjoint paths permit independent bisection without touching the live tree."""
+    if not chunks:
+        return
+    data = b''.join(chunk for _, chunk in chunks)
+    if not git(stage, 'apply', '--reverse', '--check', '-', data=data).returncode:
+        state = 'present'
+    elif not git(stage, 'apply', '--check', '-', data=data).returncode:
+        result = git(stage, 'apply', '-', data=data)
+        if result.returncode:
+            raise RuntimeError('apply failed: ' + result.stderr.decode(errors='replace'))
+        if git(stage, 'apply', '--reverse', '--check', '-', data=data).returncode:
+            raise RuntimeError('post-apply verification failed: ' + chunks[0][0])
+        state = 'restored'
+    else:
+        if len(chunks) > 1:
+            mid = len(chunks) // 2
+            _batch_rehearse(stage, chunks[:mid], states)
+            _batch_rehearse(stage, chunks[mid:], states)
+        return
+    states.update((path, state) for path, _ in chunks)
+
+
 def replay(root, manifest, *, apply=False, workspace=None, all_conflicts=False):
     root, manifest = Path(root).resolve(), Path(manifest).resolve()
     if git(root, 'rev-parse', '--show-toplevel').returncode:
@@ -313,11 +346,13 @@ def replay(root, manifest, *, apply=False, workspace=None, all_conflicts=False):
                     q = stage / p
                     q.parent.mkdir(parents=True, exist_ok=True)
                     q.write_bytes(data.replace(b'\r\n', b'\n'))
+            status = {}
+            _batch_rehearse(stage, [pair for _, parts in entries for pair in parts], status)
             for entry, chunks in entries:
                 states = []
                 for p, chunk in chunks:
-                    if git(stage, 'apply', '--reverse', '--check', '-', data=chunk).returncode == 0:
-                        states.append('present')
+                    if p in status:
+                        states.append(status[p])
                         continue
                     # New-file chunks can carry literal CRLF while the rehearsal tree is
                     # normalized. Accept only the exact reconstructed registered bytes.
@@ -326,23 +361,15 @@ def replay(root, manifest, *, apply=False, workspace=None, all_conflicts=False):
                         states.append('present')
                         continue
                     check = git(stage, 'apply', '--check', '-', data=chunk)
-                    if check.returncode:
-                        diagnostic = _safe_diagnose(root, manifest, entry, p, chunk, check, original, workspace)
-                        conflicts.append(diagnostic)
-                        if not all_conflicts:
-                            if any(read_regular(root, name) != original[name] for name in paths):
-                                raise RuntimeError('target changed concurrently; rehearsal discarded')
-                            raise ReplayConflictError(
-                                'conflict: ' + entry['id'] + ' / ' + p + '\n' + check.stderr.decode(errors='replace'),
-                                conflicts=[diagnostic], diagnostics_complete=False)
-                        states.append('conflict')
-                        continue
-                    result = git(stage, 'apply', '-', data=chunk)
-                    if result.returncode:
-                        raise RuntimeError('apply failed: ' + result.stderr.decode(errors='replace'))
-                    if git(stage, 'apply', '--reverse', '--check', '-', data=chunk).returncode:
-                        raise RuntimeError('post-apply verification failed: ' + p)
-                    states.append('restored')
+                    diagnostic = _safe_diagnose(root, manifest, entry, p, chunk, check, original, workspace)
+                    conflicts.append(diagnostic)
+                    if not all_conflicts:
+                        if any(read_regular(root, name) != original[name] for name in paths):
+                            raise RuntimeError('target changed concurrently; rehearsal discarded')
+                        raise ReplayConflictError(
+                            'conflict: ' + entry['id'] + ' / ' + p + '\n' + check.stderr.decode(errors='replace'),
+                            conflicts=[diagnostic], diagnostics_complete=False)
+                    states.append('conflict')
                 if 'conflict' in states:
                     state = 'conflict'
                 elif all(s == 'present' for s in states):

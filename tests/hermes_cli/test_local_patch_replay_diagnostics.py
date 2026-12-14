@@ -126,6 +126,29 @@ def assert_untouched(kit, index, files):
     assert not backups.exists() or not list(backups.iterdir())
 
 
+def test_bulk_replay_is_bounded_and_preserves_mixed_state(kit, driver, monkeypatch):
+    entries = [kit.new_file_patch(f'group{i}.patch', f'helpers/f{i}.py', f'n = {i}\n')
+               for i in range(18)]
+    manifest = kit.write_manifest(entries)
+    calls = []
+    original = subprocess.run
+
+    def count(*args, **kwargs):
+        calls.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'run', count)
+    result = kit.replay(driver, manifest)
+    assert len(result['changed']) == 18
+    assert len(calls) <= 10, 'clean recovery must not launch a process for each file'
+    calls.clear()
+    assert not kit.replay(driver, manifest)['changed']
+    assert len(calls) <= 6, 'checking a current kit must be batched'
+    (kit.root / 'helpers/f12.py').unlink()
+    assert kit.replay(driver, manifest)['changed'] == ['helpers/f12.py']
+    assert kit.read_bytes('helpers/f12.py') == b'n = 12\n'
+
+
 def test_confirmed_stale_untracked_new_file_reports_validated_history(kit, driver):
     old = kit.new_file_patch('old-new.patch', 'new.py', 'answer = 42\n', topic='legacy')
     current = kit.new_file_patch('new.patch', 'new.py', 'answer = 43\n', topic='current')
