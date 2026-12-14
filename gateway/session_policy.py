@@ -741,7 +741,9 @@ def _unnamed_extension_toolsets(explicit, requested, config):
     from toolsets import TOOLSETS, resolve_toolset
     configured = config.get('mcp_servers') if isinstance(config.get('mcp_servers'), dict) else {}
     named = set(explicit) | {n[4:] for n in explicit if n.startswith('mcp-') and n not in configured}
-    plugin_keys = _get_plugin_toolset_keys()
+    # Platform recovery adds the built-in messaging tools even to a narrow pick. Keep them
+    # only when named or covered by the requested composite, just like plugin toolsets.
+    plugin_keys = _get_plugin_toolset_keys() | {'agent_messaging'}
     # A plugin key may share a built-in name (``coding``); a composite pick like ``hermes-cli`` covers it only
     # when every tool it resolves to is already in the pick, otherwise the name alone would smuggle tools in.
     covered = {k for k in plugin_keys & set(TOOLSETS) if set(resolve_toolset(k)) <= requested}

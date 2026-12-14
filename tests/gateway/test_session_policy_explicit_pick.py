@@ -23,6 +23,15 @@ def test_a_pick_without_extensions_gets_no_plugin_toolset_or_mcp_server(tmp_path
     assert _toolsets(tmp_path, extensions, ['session_search']) == {'session_search'}
 
 
+def test_same_tree_messaging_follows_the_selected_tools(tmp_path):
+    config = {'platform_toolsets': {'cli': ['hermes-cli']}}
+    assert 'agent_messaging' in build_policy({'source': 'cli', 'cwd': str(tmp_path)}, config).toolsets
+    assert _toolsets(tmp_path, config, ['agent_messaging']) == {'agent_messaging'}
+    assert 'agent_messaging' in _toolsets(tmp_path, config, ['hermes-api-server'])
+    assert 'agent_messaging' not in _toolsets(tmp_path, config, ['hermes-webhook'])
+    assert 'agent_messaging' not in _toolsets(tmp_path, config, ['session_search'])
+
+
 @pytest.mark.parametrize('server', ['srv', 'mcp-srv'])
 def test_a_named_mcp_server_stays_and_the_others_do_not(tmp_path, extensions, server):
     toolsets = _toolsets(tmp_path, extensions, ['session_search', server])
