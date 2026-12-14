@@ -1028,12 +1028,18 @@ class SearchMixin:
         from tools.environments.local import _IS_WINDOWS, _msys_to_windows_path
 
         # Native Git reads stdin verbatim. Preserve find's spelling in the results.
-        if _IS_WINDOWS and env_uses_host_filesystem(self.env):
+        native_git = _IS_WINDOWS and env_uses_host_filesystem(self.env)
+        if native_git:
             escaped_root = self._escape_native_tool_arg(root)
+            git_root = _msys_to_windows_path(root).replace('\\', '/')
             git_paths = [_msys_to_windows_path(p).replace('\\', '/') for p in paths]
         else:
             escaped_root = self._escape_shell_arg(root)
+            git_root = root
             git_paths = paths
+        # find includes the search root in relative results, but git -C is already there.
+        prefix = git_root.rstrip('/') + '/'
+        git_paths = [p.removeprefix(prefix) for p in git_paths]
         probe = self._exec(
             f"git -c core.fsmonitor=false -C {escaped_root} rev-parse --is-inside-work-tree >/dev/null 2>&1",
             timeout=10,

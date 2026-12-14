@@ -379,6 +379,17 @@ class TestSearchFilesIncludesDirectories:
         assert result.error is None
         assert str(empty_dir) in [_msys_to_windows_path(p) for p in result.files]
 
+    @pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+    def test_gitignore_with_relative_search_root(self, tmp_path):
+        repo = tmp_path / 'nested repo'
+        (repo / 'ignored').mkdir(parents=True)
+        (repo / 'visible').mkdir()
+        (repo / '.gitignore').write_text('/ignored/\n', encoding='utf-8')
+        subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
+        ops = ShellFileOperations(LocalEnvironment(str(tmp_path)))
+        paths = ['nested repo/ignored', 'nested repo/visible']
+        assert ops._filter_gitignored_paths(paths, 'nested repo') == ['nested repo/visible']
+
     @pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
     @pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
     def test_rg_target_files_excludes_gitignored_empty_directory(self, tmp_path):
