@@ -79,11 +79,12 @@ async def test_busy_force_ack_finishes_before_restart(already_draining):
 async def test_force_skips_initial_after_turn_wait():
     runner, _ = make_restart_runner()
     runner.stop = AsyncMock()
-    runner._await_active_work_before_restart = AsyncMock()
+    runner._awaitable_work_count = lambda: 1
+    runner._restart_after_turn_timeout = 1800
     try:
         assert runner.request_restart(via_service=True, force=True)
         await asyncio.wait_for(runner._restart_task, timeout=2)
-        runner._await_active_work_before_restart.assert_not_awaited()
+        assert runner._restart_force_event.is_set()
         runner.stop.assert_awaited_once_with(restart=True, detached_restart=False, service_restart=True)
     finally:
         task = getattr(runner, "_restart_task", None)
@@ -153,10 +154,13 @@ async def test_force_escalation_breaks_an_active_stop_drain():
     waiting = asyncio.Event()
     runner._update_runtime_status = lambda *_args: waiting.set()
     drain = asyncio.create_task(runner._drain_active_agents(1800, 1800))
+    runner._restart_requested = True
+    runner._stop_task = drain
     try:
         await asyncio.wait_for(waiting.wait(), timeout=2)
-        runner._restart_force_event = asyncio.Event()
-        runner._restart_force_event.set()
+        assert runner.request_restart(via_service=True, force=True)
+        assert runner._stop_task is drain
+        assert not runner.request_restart(via_service=True, force=True)
         _, timed_out = await asyncio.wait_for(drain, timeout=2)
         assert timed_out
     finally:
