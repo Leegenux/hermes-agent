@@ -53,6 +53,7 @@ def _register_subagent(record: dict[str, Any]) -> None:
     if not sid:
         return
     record.setdefault("accepting_steer", True)
+    record.setdefault("accepting_messages", True)
     with _active_subagents_lock:
         _active_subagents[sid] = record
 
@@ -63,10 +64,20 @@ def _unregister_subagent(subagent_id: str, *, agent: Any = None, stopping: bool 
         if record is None or not (agent is None or record.get("agent") is agent):
             return
         _active_subagents.pop(subagent_id, None)
+        record["accepting_messages"] = False
+        record["accepting_steer"] = False
+        _agent = record.get("agent")
+        if _agent is not None:
+            from tools.delegate_tool_messages import reject_undelivered_inbox
+            reject_undelivered_inbox(_agent, "target_finished_before_delivery")
         sid = record.get("subagent_id")
         if not sid:
             return
-        retained = {k: record.get(k) for k in ("goal", "delegation_id", "owner_agent_session_id")}
+        retained = {k: record.get(k) for k in (
+            "goal", "delegation_id", "owner_agent_session_id", "root_session_id", "profile_key", "parent_id",
+        )}
+        retained["subagent_id"] = sid
+        retained["session_id"] = str(getattr(record.get("agent"), "session_id", "") or "") or None
         owners = set()
         prev = _recent_subagents.get(sid)
         if prev is not None:
@@ -120,6 +131,7 @@ def _close_subagent_steering(subagent_id: str, agent: Any) -> Optional[str]:
         if record is None or record.get("agent") is not agent:
             return None
         record["accepting_steer"] = False
+        record["accepting_messages"] = False
         drain = getattr(agent, "_drain_pending_steer", None)
         if not callable(drain):
             return None

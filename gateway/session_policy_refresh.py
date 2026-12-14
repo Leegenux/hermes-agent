@@ -101,6 +101,7 @@ def _mcp_servers(policy, config, live, toolsets, secrets, replaced):
     request = json.loads(policy.request_json)
     sections = [section if isinstance(section, dict) else {} for section in (config.get('mcp_servers'), live.get('mcp_servers'))]
     pick, picked, enabled = request.get('toolsets'), set(), enabled_mcp_server_names(live)
+    aliases = set()
     if pick is not None:
         # The launch pick's servers are an allowlist: each stays only while config enables it, and once all
         # are gone the chat has none, never every enabled server. A server that is now disabled or removed
@@ -109,6 +110,7 @@ def _mcp_servers(policy, config, live, toolsets, secrets, replaced):
         known = set(sections[0]) | set(sections[1])
         server = partial(_server_name, known)
         picked = {server(name) for name in pick if isinstance(name, str) and server(name) in known}
+        aliases = {name for name in pick if isinstance(name, str) and name != server(name) and server(name) in picked}
         pick = [name for name in pick if not isinstance(name, str) or server(name) not in picked - enabled]
     try:
         selected = _resolve_toolsets({} if pick is None else {'toolsets': pick},
@@ -125,7 +127,10 @@ def _mcp_servers(policy, config, live, toolsets, secrets, replaced):
         config.pop('mcp_servers', None)
     replaced.add('mcp_servers')
     servers = selected & enabled & picked if picked else selected & enabled
-    return tuple(sorted((set(toolsets) - set(sections[0]) - set(sections[1])) | servers))
+    # A server-only selection can retain its prefix to avoid a same-named built-in.
+    # Refresh that spelling too, including when the server disappears and later returns.
+    return tuple(sorted((set(toolsets) - set(sections[0]) - set(sections[1]) - aliases)
+                        | servers | (aliases & selected)))
 
 
 def _server_name(servers, name):

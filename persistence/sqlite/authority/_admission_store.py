@@ -61,7 +61,7 @@ __all__ = [
 def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: str,
                         request_id: str, payload: dict, intent: str = 'queue',
                         gate=None, replaces=None, supersedes=None, api_target=None, rewrite=None,
-                        hosted=None, fold=None) -> tuple[dict, bool]:
+                        hosted=None, fold=None, _conn=None) -> tuple[dict, bool]:
     """Admit input; ``(row, created)``. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every
     attempt) refuses a NEW write after the queue cap, then the typed extras run in the same write before the insert. Exact
     existing and terminal replays bypass both; ``replaces`` runs its replay check on the exact live replay."""
@@ -70,10 +70,11 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
     if intent not in ('queue', 'steer', 'redirect'):
         raise AuthorityRefusal('invalid_params')
     encoded = _json(payload)
-    retired = retry_terminal_admission(holder, epoch=epoch, principal_id=principal_id, session_id=session_id,
-        request_id=request_id, payload=payload, intent=intent)
-    if retired is not None:
-        return retired, False
+    if _conn is None:
+        retired = retry_terminal_admission(holder, epoch=epoch, principal_id=principal_id, session_id=session_id,
+            request_id=request_id, payload=payload, intent=intent)
+        if retired is not None:
+            return retired, False
     digest = admission_fingerprint(canonical_target=session_id, payload={'input': retry_input(json.loads(encoded)), 'intent': intent})
     def write(conn):
         _epoch(conn, epoch)
@@ -103,7 +104,7 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
             VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
             (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), encoded, digest, intent, epoch))
         return _row(_admission(conn, admission_id)), True
-    return holder._execute_write(write)
+    return holder._execute_write(write) if _conn is None else write(_conn)
 
 
 def get_session_admission(holder, *, admission_id: str) -> dict | None:
@@ -220,7 +221,7 @@ def return_session_claim(holder, *, epoch: int, admission_id: str, generation: i
 
 
 def settle_session_input(holder, *, epoch: int, admission_id: str, generation: int, outcome: str,
-                         result: dict | None = None, _transfers=None, boundary=None) -> dict:
+                         result: dict | None = None, _transfers=None, boundary=None, continuation_gate=None) -> dict:
     """``boundary`` (a ``TurnBoundary``) closes the turn on its current transcript in this same write, before the
     result and the terminal status are stored; raising rolls the settlement back."""
     if outcome not in ('completed', 'interrupted', 'rejected', 'failed'):
@@ -237,6 +238,16 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
         if boundary is not None:
             close_discarded_turn(holder, conn, row, boundary.notice, replace_after=boundary.replace_after,
                                  display_metadata=boundary.display_metadata)
+        if outcome == 'completed' and continuation_gate is not None and row['principal_id'].startswith('automation:'):
+            from functools import partial
+            from gateway.completion_report_continuation import queue_unreported_on_conn
+            from hermes_state_runtime import RuntimeStoreError
+
+            admit = partial(admit_session_input, holder, epoch=epoch, gate=continuation_gate, _conn=conn)
+            try:
+                queue_unreported_on_conn(conn, row=_row(row), admit=admit)
+            except RuntimeStoreError as exc:
+                raise AuthorityRefusal(exc.reason, field=exc.field, detail=exc.detail) from exc
         if result is not None:
             from ._runtime import RESULT_PREFIX
             encoded = _json(encode_result(compact_result(result, user_message=json.loads(row['payload_json']).get('text'))))
