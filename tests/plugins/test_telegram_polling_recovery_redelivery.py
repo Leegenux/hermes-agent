@@ -2,6 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -31,6 +32,7 @@ def _adapter(runner):
 @pytest.mark.asyncio
 async def test_in_place_recovery_wakes_failed_delivery_exactly_once():
     runner = _Runner()
+    runner._redeliver_failed_obligations_for_platform = AsyncMock(return_value=0)
     adapter, generation = _adapter(runner)
     adapter._send_path_degraded = True
 
@@ -43,6 +45,10 @@ async def test_in_place_recovery_wakes_failed_delivery_exactly_once():
     assert adapter._record_polling_progress(generation) is True
     await asyncio.sleep(0)
     assert len(runner.calls) == 1
+    task = getattr(adapter, '_send_path_recovery_task', None)
+    if task is not None:
+        await asyncio.wait_for(task, timeout=5)
+    runner._redeliver_failed_obligations_for_platform.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -1563,7 +1563,6 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         """Record successful getUpdates I/O for the current generation only; True when accepted."""
         if self._teardown_started or not self._polling_progress_accepting or generation != self._polling_generation:
             return False
-        was_degraded = self._send_path_degraded
         if not self._polling_progress_event.is_set():
             # First confirmed round-trip resolves the "health pending" line both reconnect paths end on.
             # After network-error WARNINGs the line must read as the matching recovery event (#111211).
@@ -1574,15 +1573,6 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         self._polling_network_error_count = 0
         self._note_conflict_quiet_progress(self._polling_last_progress_monotonic)
         mark_send_path_recovered(self)
-        if was_degraded:
-            # Local: hand the degraded -> healthy edge to the runner's debounced, profile-scoped sweep.
-            runner = getattr(self, "gateway_runner", None)
-            schedule = getattr(runner, "_schedule_send_path_recovery", None)
-            if callable(schedule):
-                try:
-                    schedule(self, reason="recovered")
-                except Exception:
-                    logger.debug("[%s] Could not schedule send-path recovery sweep", self.name, exc_info=True)
         return True
 
     def _observe_polling_request_result(self, request, generation, result):
