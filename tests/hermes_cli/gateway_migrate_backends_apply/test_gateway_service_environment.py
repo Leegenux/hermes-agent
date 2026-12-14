@@ -7,6 +7,7 @@ as systemd does, on the gateway's side and the old backend's. Follow-up to #1574
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 
 import pytest
@@ -78,6 +79,7 @@ def test_a_gateway_unit_not_installed_yet_starts_with_the_manager_and_what_insta
                                                                                          no_gateway_unit):
     monkeypatch.setattr(backends_host, "_systemctl", FakeSystemctl("SOMEVAR=same\nPATH=/usr/bin\n"))
 
+    monkeypatch.setattr(SystemHost, "gateway_kind", lambda self: "systemd")
     env, why = SystemHost(home).gateway_environment()
 
     assert why is None
@@ -140,6 +142,7 @@ def test_an_installed_gateway_unit_is_still_read_from_systemd(home, monkeypatch,
     monkeypatch.setattr(gw, "get_systemd_unit_path", lambda system=False: unit)
     fake = FakeSystemctl("SOMEVAR=same\n", {gw.get_service_name(): "Environment=X=1\nEnvironmentFiles=\n"})
     monkeypatch.setattr(backends_host, "_systemctl", fake)
+    monkeypatch.setattr(SystemHost, "gateway_kind", lambda self: "systemd")
 
     env, why = SystemHost(home).gateway_environment()
 
@@ -191,7 +194,7 @@ def _show(env, unset=""):
 def test_unset_environment_is_applied_on_both_sides_before_comparing(home, capsys, monkeypatch, gateway_unit,
                                                                      old, gateway, refused):
     _dotenv(home, _TEMPLATE)
-    old = old.replace("HOME_PIN", f"HERMES_HOME={_installed(home)}")
+    old = old.replace("HOME_PIN", shlex.quote(f"HERMES_HOME={_installed(home)}"))
     monkeypatch.setattr(backends_host, "_systemctl",
                         FakeSystemctl("", {"hermes-dashboard.service": old, gateway_unit: gateway}))
 
@@ -200,9 +203,9 @@ def test_unset_environment_is_applied_on_both_sides_before_comparing(home, capsy
     assert (code, bool(_template_blockers(out))) == ((engine.EXIT_BLOCKED, True) if refused else (engine.EXIT_OK, False))
 
 
-def test_a_unit_that_unsets_its_hermes_home_is_not_this_homes(home, capsys, monkeypatch, gateway_unit, tmp_path):
+def test_a_unit_that_unsets_its_hermes_home_is_not_this_homes(home, capsys, monkeypatch, gateway_unit):
     """``Environment=HERMES_HOME=<this home>`` with ``UnsetEnvironment=HERMES_HOME`` runs the account's default home."""
-    old = _show(f"HERMES_HOME={_installed(home)} HOME={tmp_path / 'acct'}", "HERMES_HOME")
+    old = _show(shlex.quote(f"HERMES_HOME={_installed(home)}") + " HOME=/srv/acct", "HERMES_HOME")
     monkeypatch.setattr(backends_host, "_systemctl",
                         FakeSystemctl("", {"hermes-dashboard.service": old, gateway_unit: _show("")}))
 
