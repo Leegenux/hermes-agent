@@ -15,7 +15,6 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from tools import delegate_tool_config
@@ -65,16 +64,15 @@ def _release_resume(sid: str, spec: dict[str, Any]) -> None:
 def _transcript_store(parent_agent: Any) -> Iterator[Any]:
     """A handle on the store the parent's children write to (``_open_child_session_db``), or None. Never the
     parent's own object: a gateway parent holds an async wrapper whose methods are coroutines."""
-    from persistence_assembly import Persistence, open_persistence, profile_scope
-    parent_db = getattr(parent_agent, "_session_db", None)
-    db_path = getattr(parent_db, "db_path", None)
-    if isinstance(parent_db, Persistence):
-        scope = parent_db.scope
-    elif isinstance(db_path, (str, Path)):
-        scope = profile_scope(home=Path(db_path).parent)
-    else:
+    from persistence import ProfileScope
+    from persistence_assembly import open_persistence, profile_scope
+    from tools.delegate_tool_resumable import _db_path_for
+
+    target = _db_path_for(parent_agent)
+    if target is None:
         yield None
         return
+    scope = target if isinstance(target, ProfileScope) else profile_scope(home=target.parent)
     with open_persistence(scope) as store:
         yield store
 
@@ -160,6 +158,7 @@ def _segment_tip(db: Any, sid: str, session_id: str) -> str:
 def _start(
     sid: str, message: str, spec: dict[str, Any], parent_agent: Any, background: bool,
     record: Optional[dict[str, Any]] = None, run_origin: str = "continue",
+    message_meta: Optional[dict[str, Any]] = None,
 ) -> tuple[Optional[str], Optional[str]]:
     """Rebuild, hydrate and dispatch the continued child: ``(tool result JSON, None)`` or ``(None, error)`` when
     it was refused before anything ran."""
@@ -201,6 +200,11 @@ def _start(
         db.sessions.reopen(session_id)  # its close() ended it; the continued child's close() ends it again
         children[0][2]._delegate_continue_history = history
         children[0][2]._delegate_run_origin = run_origin  # a parent's own continue ends automatic resumes of it
+        if message_meta:
+            children[0][2]._delegate_message_meta = dict(message_meta)
+            round_number = message_meta.get("round")
+            if isinstance(round_number, int) and round_number >= 0:
+                children[0][2]._delegate_collab_round = round_number
         from tools.delegate_tool_resumable import hold_claim, last_workspace
         children[0][2]._delegate_continue_workspace = last_workspace(parent_agent, sid)
         if record is not None:  # a run that fails before it records itself hands the claim back
@@ -223,7 +227,7 @@ def _start(
 
 
 def continue_subagent(subagent_id: Optional[str], message: Optional[str], parent_agent: Any, *, background: bool,
-                      auto: bool = False) -> str:
+                      auto: bool = False, message_meta: Optional[dict[str, Any]] = None) -> str:
     """delegate_task(action='continue'): validate ownership and finished state, then run ``message`` as the
     child's next turn. Returns the usual dispatch handle (new delegation_id, same subagent_id) or, where the
     session joins children inline, the joined result. ``auto``: the ``delegation.auto_resume`` scheduler's
@@ -239,7 +243,8 @@ def continue_subagent(subagent_id: Optional[str], message: Optional[str], parent
     if spec is None:
         return tool_error(err or _NOT_FOUND.format(sid=sid))
     try:
-        result, err = _start(sid, text, spec, parent_agent, background, record, "auto" if auto else "continue")
+        result, err = _start(sid, text, spec, parent_agent, background, record, "auto" if auto else "continue",
+                             message_meta=message_meta)
     except Exception as exc:
         logger.warning("delegate_task continue of %s failed before dispatch", sid, exc_info=True)
         result, err = None, f"Could not continue subagent '{sid}': {exc}"

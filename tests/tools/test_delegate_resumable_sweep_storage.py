@@ -6,6 +6,7 @@ whole instead of leaving a pin with no row and later a partial row nobody can cl
 Real SQLite, real git, real sweep, real dispatch against a temp HERMES_HOME; only the model is scripted.
 """
 
+from tools.delegate_tool_collab import db_path_for
 import json
 import sqlite3
 import time
@@ -15,7 +16,7 @@ import pytest
 
 from tests.tools.test_delegate_continue import _completion, _parent
 from tests.tools.test_delegate_resumable import _db_rows, _FailingModel, _forget_process_state, _git
-from tests.tools.test_delegate_resumable_pins import _backdate, _repo, _run, _store_path
+from tests.tools.test_delegate_resumable_pins import _backdate, _repo, _run
 
 
 def _tree(repo, name, *, dirty):
@@ -33,10 +34,9 @@ def _tree(repo, name, *, dirty):
 def _unpinned_record(parent, sid, tree):
     """A resumable record that lost its pin to the cap while staying continuable."""
     from tools import delegate_tool_resumable as r
-    assert r._write(r._db_path_for(parent), lambda ledger: r._upsert(
-        ledger, sid, {"owners": [parent.session_id], "session_id": "child", "cwd": str(tree),
-                      "pin_paths": [str(tree)], "worktrees_at_start": []},
-        state="resumable", pinned=False, expires_at=time.time() + 3600, expected=None))
+    assert r._write(r._db_path_for(parent), lambda ledger: r._upsert(ledger, sid, {"owners": [parent.session_id], "session_id": "child", "cwd": str(tree),
+                              "pin_paths": [str(tree)], "worktrees_at_start": []},
+                  state="resumable", pinned=False, expires_at=time.time() + 3600, expected=None))
 
 
 def _continue_now(parent, sid, tree):
@@ -108,7 +108,7 @@ def test_the_record_keeps_no_endpoint_credential_and_still_refuses_a_changed_end
         _completion(out["delegation_id"])
         sid = out["subagent_ids"][0]
         assert model.builds[0]["base_url"] == secret_url
-        with sqlite3.connect(_store_path(parent)) as conn:  # health: allow HX015 -- temp-home store
+        with sqlite3.connect(db_path_for(parent, fallback=False)) as conn:  # health: allow HX015 -- temp-home store
             raw = conn.execute("SELECT record_json FROM resumable_subagents WHERE subagent_id=?", (sid,)).fetchone()[0]
         assert "FIXTURE" not in raw and "llm.invalid" not in raw, raw
 
