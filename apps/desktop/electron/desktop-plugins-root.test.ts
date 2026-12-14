@@ -249,8 +249,9 @@ describe('reconcileUnifiedDesktopHalves', () => {
     // A root entry beside a link would publish whatever the link names: refused, never copied.
     const leaky = path.join(home, 'plugins', 'leaky')
     write(path.join(leaky, 'plugin.js'), 'x')
-    write(path.join(home, 'secret'), 's')
-    fs.symlinkSync(path.join(home, 'secret'), path.join(leaky, 'secret'))
+    const outside = path.join(home, 'outside')
+    write(path.join(outside, 'secret'), 's')
+    fs.symlinkSync(outside, path.join(leaky, 'outside'), process.platform === 'win32' ? 'junction' : 'dir')
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
     try {
