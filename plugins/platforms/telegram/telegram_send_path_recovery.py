@@ -29,7 +29,10 @@ class TelegramSendPathRecoveryMixin:
         if (not getattr(result, "success", False) and getattr(result, "error", None) == "send_path_degraded"
                 and isinstance(delivery_adapter, TelegramSendPathRecoveryMixin)
                 and not delivery_adapter.send_path_degraded and getattr(delivery_adapter, "_running", False)):
-            _schedule_recovery_sweep(delivery_adapter)
+            # BasePlatformAdapter already handed the late row to a profile-aware runner.
+            runner = getattr(delivery_adapter, "gateway_runner", None)
+            if not callable(getattr(runner, "_schedule_send_path_recovery", None)):
+                _schedule_recovery_sweep(delivery_adapter)
 
 
 def mark_send_path_recovered(adapter) -> None:
@@ -53,6 +56,13 @@ def mark_send_path_recovered(adapter) -> None:
 def _schedule_recovery_sweep(adapter) -> None:
     """One coalesced runtime-ledger sweep per adapter; an edge during a running sweep reruns it."""
     runner = getattr(adapter, "gateway_runner", None)
+    schedule = getattr(runner, "_schedule_send_path_recovery", None)
+    if callable(schedule):
+        try:
+            schedule(adapter, reason="recovered")
+        except Exception:
+            logger.exception("Could not schedule Telegram send-path recovery")
+        return
     redeliver = getattr(runner, "_redeliver_failed_obligations_for_platform", None)
     if not callable(redeliver):
         return
