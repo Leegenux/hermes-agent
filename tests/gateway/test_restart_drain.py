@@ -18,7 +18,7 @@ from tests.gateway.restart_test_helpers import make_restart_runner, make_restart
 
 
 @pytest.mark.asyncio
-async def test_restart_command_while_busy_requests_drain_without_interrupt(monkeypatch):
+async def test_restart_command_while_busy_names_the_work_instead_of_restarting(monkeypatch):
     # Ensure INVOCATION_ID is NOT set — systemd sets this in service mode,
     # which changes the restart call signature.
     monkeypatch.delenv("INVOCATION_ID", raising=False)
@@ -45,18 +45,19 @@ async def test_restart_command_while_busy_requests_drain_without_interrupt(monke
 
     result = await runner._handle_message(event)
 
-    expected = t("gateway.draining", count=1)
-    assert result == expected
+    expected = f"{t('gateway.restart.blocked')}\n1 agent"
+    # The count line is followed by one readable line per blocking unit; the asking chat is marked.
+    assert result.startswith(expected + "\n• ")
+    assert result.splitlines()[2].endswith("← this chat")
     # Guard against the silent-degradation regression in #22266: if the i18n
     # catalog cannot be resolved (e.g. workers losing the locales path)
-    # then ``t("gateway.draining", count=1)`` returns the bare key
-    # ``"gateway.draining"`` instead of the formatted English string, and both
-    # sides of the equality above would still match. Assert on the catalog
-    # output explicitly so a broken locale resolution fails loudly here.
-    assert expected != "gateway.draining"
-    assert "Draining" in expected and "1" in expected
+    # then ``t(...)`` returns the bare key instead of the formatted English
+    # string, and both sides of the equality above would still match. Assert on
+    # the catalog output explicitly so a broken locale resolution fails loudly.
+    assert expected != "gateway.restart.blocked"
+    assert "Not restarting" in expected and "1 agent" in expected
     running_agent.interrupt.assert_not_called()
-    runner.request_restart.assert_called_once_with(detached=True, via_service=False)
+    runner.request_restart.assert_not_called()
 
 
 def test_load_busy_text_mode_follows_input_mode_and_honors_legacy(tmp_path, monkeypatch):
@@ -427,10 +428,14 @@ async def test_restart_wait_never_interrupts_a_delegation_at_the_cap(monkeypatch
     warned = asyncio.Event()
     monkeypatch.setattr("gateway.restart_when_idle.logger.warning",
                         lambda msg, *args: warned.set() if "NOT interrupted" in msg and "d1" in str(args) else None)
-    waiting = asyncio.ensure_future(runner._await_active_work_before_restart())
-    await asyncio.wait_for(warned.wait(), timeout=5.0)  # the cap elapsed and only warned
-    assert not waiting.done()
-    waiting.cancel()
+    assert runner.request_restart(via_service=True)
+    waiting = runner._restart_task
+    try:
+        await asyncio.wait_for(warned.wait(), timeout=5.0)  # the cap elapsed and only warned
+        assert not waiting.done()
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -987,7 +992,8 @@ async def test_request_restart_still_waits_for_worker_without_its_own_scope(monk
         assert cron_units[0]["external"] is True and cron_units[0]["restart_safe"] is False
         # Still awaited: the wait does not return while this run is in flight.
         with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(runner._await_active_work_before_restart(), timeout=0.5)
+            from gateway.restart_when_idle import await_idle
+            await asyncio.wait_for(await_idle(runner), timeout=0.5)
     finally:
         sched.release_running_job("degraded-job")
 
