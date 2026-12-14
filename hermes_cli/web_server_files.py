@@ -296,6 +296,7 @@ def _agent_fs_path(
             own_sandbox_only=own_sandbox_only, workspace_cwd=workspace_cwd,
         )
         return translated if translated is not None else host
+    raw = _file_url_container_text(raw)
     translated = _agent_container_path(
         raw, profile_home=profile_home, workspace_key=workspace_key, own_sandbox_only=own_sandbox_only,
         workspace_cwd=workspace_cwd,
@@ -308,15 +309,22 @@ def _agent_fs_path(
 
 
 def _file_url_container_text(raw: str) -> str:
-    """The path a POSIX gateway's ``file:`` URL names (``file:///workspace/x`` -> ``/workspace/x``),
-    so a container path spelled as a URL translates like the bare path. Any other text, and every
-    URL on a Windows gateway, is returned unchanged; ``_fs_path`` already refused a bad URL."""
-    if os.name == "nt" or not raw.lower().startswith("file:"):
+    """Use the same mount lookup for ``file:///workspace/x`` and ``/workspace/x``.
+
+    Leave drive and UNC URLs to the native host resolver. The caller retains the original
+    URL for host lookup, so the mount candidate is never decoded twice.
+    """
+    if not raw.lower().startswith("file:"):
         return raw
     try:
-        return _file_url_path(raw)
-    except ValueError:
+        path = _file_url_path(raw)
+    except (OSError, ValueError):
         return raw
+    if os.name == "nt":
+        if not path.startswith("\\") or path.startswith("\\\\"):
+            return raw
+        return path.replace("\\", "/")
+    return path
 
 
 def _is_unmapped_container_path(raw: str, *, profile_home: Path | None = None) -> bool:
