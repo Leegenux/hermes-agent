@@ -113,7 +113,8 @@ DELEGATION_EVENT_KEYS = DELEGATION_TASK_KEYS | frozenset(DELEGATION_ROUTE_KEYS) 
     "stall_phase", "stall_grace_seconds"})
 
 #: Redelivery attempts an obligation may spend.
-OBLIGATION_MAX_ATTEMPTS = 3
+OBLIGATION_MAX_ATTEMPTS = 20
+OBLIGATION_RUNTIME_RETRY_SECONDS = 30 * 60
 #: An obligation older than this is abandoned by the sweeps.
 OBLIGATION_STALE_AFTER_SECONDS = 24 * 60 * 60
 #: Delivered and abandoned obligations older than this are pruned.
@@ -585,7 +586,7 @@ class CoordinationRepository(SubagentLedger, Protocol):
 
     # ── delivery obligations (gateway/delivery_ledger.py) ──
 
-    def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None, owner: OwnerStamp) -> None:
+    def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str, thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None, owner: OwnerStamp, bind: Optional[Callable[[Any], None]] = None) -> None:
         """Insert or replace a ``pending`` row with 0 attempts, stamped to ``owner`` (``adapter_profile`` stripped, ``'default'`` when unset), then the retention prune in the same write."""
         ...
 
