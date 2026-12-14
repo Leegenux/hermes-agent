@@ -48,7 +48,11 @@ if (!primary) {
   report('secondary', { marker: readNvidiaEglMarker(options.userData) })
   app.exit(0)
 } else {
-  app.on('before-quit', () => recovery.cleanExit())
+  app.on('before-quit', () => {
+    recovery.cleanExit()
+    report('clean-exit')
+  })
+  app.on('quit', () => report('quit'))
   void app.whenReady().then(() => {
     if (options.quitBeforeReveal) {
       recovery.cleanExit()

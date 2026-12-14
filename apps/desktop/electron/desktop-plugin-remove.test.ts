@@ -98,7 +98,7 @@ describe('removeDesktopPlugin', () => {
     const { home, root } = makeRoot()
     const real = path.join(home, 'elsewhere')
     write(path.join(real, 'plugin.js'), 'export default {}')
-    fs.symlinkSync(real, path.join(root, 'linked'), 'dir')
+    fs.symlinkSync(real, path.join(root, 'linked'), process.platform === 'win32' ? 'junction' : 'dir')
 
     expect((await removeDesktopPlugin(root, 'linked')).ok).toBe(true)
     expect(fs.existsSync(path.join(root, 'linked'))).toBe(false)

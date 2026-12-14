@@ -24,7 +24,9 @@ function fixture(kit) {
   for (const file of ['stage-msixbundle.mjs', 'bundle-store-msixbundle.mjs', 'msix-shared.mjs', 'release-content-types.json']) {
     fs.copyFileSync(path.join(repo, 'scripts', file), path.join(root, 'scripts', file))
   }
-  fs.copyFileSync(path.join(repo, 'apps/desktop/scripts/windows-bundle-tools.mjs'), path.join(desktop, 'scripts/windows-bundle-tools.mjs'))
+  for (const file of ['windows-bundle-tools.mjs', 'prepared-packaging.mjs']) {
+    fs.copyFileSync(path.join(repo, 'apps/desktop/scripts', file), path.join(desktop, 'scripts', file))
+  }
   fs.copyFileSync(path.join(repo, 'apps/desktop/product-identity.cjs'), path.join(desktop, 'product-identity.cjs'))
   fs.writeFileSync(path.join(desktop, 'package.json'), JSON.stringify({ name: 'fixture', version: '0.21.1' }))
   fs.writeFileSync(path.join(desktop, 'electron-builder.config.cjs'), `module.exports=${JSON.stringify({ directories: { buildResources: kit }, toolsets: { winCodeSign: { url: 'file://' + kit } } })}\n`)
@@ -100,7 +102,7 @@ test.runIf(process.platform === 'win32')('commit assembly preserves per-arch pac
   const { root, env, commit, release } = fixture(path.dirname(path.dirname(tools.makeappx)))
   try {
     const info = identity(root, env, 'bundled')
-    assert.throws(() => identity(root, env, 'store'), /Store.*stable/)
+    assert.throws(() => identity(root, env, 'store'), /Store packaging is only eligible for release tags/)
     const inputs = {}
     for (const arch of ['x64', 'arm64']) {
       const file = makePackage(tools.makeappx, root, release, info, 'bundled', arch, env)

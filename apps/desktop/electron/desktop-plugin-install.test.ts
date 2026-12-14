@@ -298,7 +298,7 @@ describe('installDesktopPluginFromGit', () => {
     const result = await installDesktopPluginFromGit('git', pathToFileURL(repo).href, appRoot, { sha: probe.sha })
 
     expect(result).toMatchObject({ ok: true })
-    expect(fs.readFileSync(path.join(appRoot, result.pluginName!, 'panel.js'), 'utf8')).toBe('reviewed\n')
+    expect(fs.readFileSync(path.join(appRoot, result.pluginName!, 'panel.js'), 'utf8')).toMatch(/^reviewed\r?\n$/)
 
     const refused = await installDesktopPluginFromGit('git', pathToFileURL(repo).href, appRoot, {
       force: true,
@@ -307,7 +307,7 @@ describe('installDesktopPluginFromGit', () => {
 
     expect(refused).toMatchObject({ ok: false, sourceMoved: true })
     expect(refused.error).toContain('the source may have changed since you reviewed it')
-    expect(fs.readFileSync(path.join(appRoot, result.pluginName!, 'panel.js'), 'utf8')).toBe('reviewed\n')
+    expect(fs.readFileSync(path.join(appRoot, result.pluginName!, 'panel.js'), 'utf8')).toMatch(/^reviewed\r?\n$/)
   })
 
   it('installs a reviewed catalog pin that names an annotated tag at the commit it points at', async () => {
@@ -325,7 +325,7 @@ describe('installDesktopPluginFromGit', () => {
     const result = await installDesktopPluginFromGit('git', pathToFileURL(repo).href, appRoot, { sha: tagObject })
 
     expect(result).toMatchObject({ ok: true })
-    expect(fs.readFileSync(path.join(appRoot, result.pluginName!, 'panel.js'), 'utf8')).toBe('reviewed\n')
+    expect(fs.readFileSync(path.join(appRoot, result.pluginName!, 'panel.js'), 'utf8')).toMatch(/^reviewed\r?\n$/)
   })
 
   it.each([

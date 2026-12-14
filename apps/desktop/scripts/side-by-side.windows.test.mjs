@@ -12,7 +12,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
-const { test } = await import(process.env.VITEST ? 'vitest' : 'node:test')
+const { test } = process.env.VITEST ? await import('vitest') : await import('node:test')
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, { encoding: 'utf8', windowsHide: true, ...options })
@@ -36,8 +36,9 @@ function attribute(xml, element, name) {
 async function nativeProof() {
   const sdkRoot = path.join(process.env['ProgramFiles(x86)'], 'Windows Kits/10/bin')
   const sdkArch = process.arch === 'arm64' ? 'arm64' : 'x64'
-  const sdk = fs.readdirSync(sdkRoot).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+  const sdk = (fs.existsSync(sdkRoot) ? fs.readdirSync(sdkRoot) : []).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
     .map(version => path.join(sdkRoot, version, sdkArch, 'makeappx.exe')).find(file => fs.existsSync(file))
+    ?? (await (await import('./windows-bundle-tools.mjs')).ensureWindowsBundleTools()).makeappx
   assert.ok(sdk, `Windows SDK makeappx.exe (${sdkArch}) is required`)
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-sxs-sdk-'))
   // Retain failed runs for native diagnostics. Successful SDK-only runs leave
@@ -48,8 +49,8 @@ async function nativeProof() {
   const copied = [
     'apps/desktop/product-identity.cjs', 'apps/desktop/electron-builder.config.cjs',
     'apps/desktop/package.json', 'apps/desktop/update-feed.cjs',
-    'apps/desktop/assets/msix-manifest.xml',
-    ...['before-build', 'gen-msix-manifest', 'mac-sign', 'payload-digests', 'write-build-stamp', 'utils']
+    'apps/desktop/assets/msix-manifest.xml', 'apps/desktop/scripts/mac-icon.cjs',
+    ...['before-build', 'bundle-env', 'gen-msix-manifest', 'mac-sign', 'mac-sign-cache', 'payload-digests', 'write-build-stamp', 'utils']
       .map(name => `apps/desktop/scripts/${name}.mjs`),
     'scripts/msix-shared.mjs', 'scripts/release-content-types.json', 'scripts/build/python.mjs',
     'scripts/bundles/desktop_prepare.py', 'hermes_cli/release_channels.py', 'hermes_cli/__init__.py',

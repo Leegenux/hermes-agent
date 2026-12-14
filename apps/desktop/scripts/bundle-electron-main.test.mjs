@@ -26,6 +26,14 @@ beforeAll(async () => {
     `
     import { readFileSync } from 'node:fs'
     import { registerHooks } from 'node:module'
+    import os from 'node:os'
+    // The simulated Linux entry resolves homes with POSIX paths. Keep the
+    // drive implicit on Windows so path.posix.resolve sees an absolute path.
+    if (process.platform === 'win32') {
+      const unixPath = value => value.replaceAll('\\\\', '/').replace(/^[A-Za-z]:/, '')
+      if (process.env.HERMES_HOME) process.env.HERMES_HOME = unixPath(process.env.HERMES_HOME)
+      if (process.env.HOME) os.homedir = () => unixPath(process.env.HOME)
+    }
     Object.defineProperty(process, 'platform', { value: 'linux' })
     if (process.argv.some(arg => arg.startsWith('--ozone-platform='))) {
       console.log(JSON.stringify({ relaunched: process.argv.slice(2) }))
