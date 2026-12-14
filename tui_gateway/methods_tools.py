@@ -283,26 +283,30 @@ def _stop_session_collaboration(session):
     if not session:
         return
     agent = session.get("agent")
-    db = getattr(agent, "_session_db", None)
-    if db is not None and getattr(db, "db_path", None):
-        try:
-            from tools.delegate_tool_messages import note_user_stop
-            from tools.delegate_tool_wake import cancel_root_wakes
-            ids = list(dict.fromkeys(x for x in (session.get("session_key"), getattr(agent, "session_id", None)) if x))
+    try:
+        from tools.delegate_tool_collab import db_path_for
+        from tools.delegate_tool_messages import note_user_stop
+        from tools.delegate_tool_wake import cancel_root_wakes
+        path = db_path_for(agent, fallback=False)
+        if not path:
+            return
+        ids = dict.fromkeys(x for x in (session.get("session_key"), getattr(agent, "session_id", None)) if x)
+        lineage = getattr(getattr(agent, "persistence", None), "lineage", None)
+        if lineage is not None:
             for sid in tuple(ids):
-                for attr in ("get_compression_lineage", "get_compression_tip"):
+                for resolve in (lineage.lineage, lineage.tip):
                     try:
-                        value = getattr(db, attr)(sid)
+                        value = resolve(sid)
                     except Exception:
                         continue  # The session id itself still has to be stopped.
                     for candidate in value if isinstance(value, (list, tuple)) else (value,):
-                        if isinstance(candidate, str) and candidate and candidate not in ids:
-                            ids.append(candidate)
-            for sid in ids:
-                if note_user_stop(str(db.db_path), sid, root_agent=agent):
-                    cancel_root_wakes(str(db.db_path), sid)
-        except Exception:
-            logger.warning("legacy collaboration cleanup failed", exc_info=True)
+                        if isinstance(candidate, str) and candidate:
+                            ids[candidate] = None
+        for sid in ids:
+            if note_user_stop(path, sid, root_agent=agent):
+                cancel_root_wakes(path, sid)
+    except Exception:
+        logger.warning("legacy collaboration cleanup failed", exc_info=True)
 
 
 @_rpc("process.stop", 5010, live_session=True)
