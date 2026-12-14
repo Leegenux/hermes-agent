@@ -336,6 +336,8 @@ def home(tmp_path, monkeypatch):
     h = tmp_path / "hermes-home"
     h.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(h))
+    if os.name == "nt":
+        monkeypatch.setenv("LOGNAME", "u")  # the fake systemd account used by the linger instructions
     monkeypatch.setattr(engine, "VERIFY_SECONDS", 0.0)
     monkeypatch.setattr(engine, "ROLLBACK_VERIFY_SECONDS", 0.0)
     monkeypatch.setattr(engine, "RESTART_HANDOFF_SECONDS", 0.0)
@@ -944,6 +946,24 @@ def test_running_turns_count_markers_the_backend_wrote_in_any_profile(tmp_path, 
         assert SystemHost(home).running_turns(os.getpid(), None) == 1
 
 
+@contextlib.contextmanager
+def _unreadable_marker(path):
+    if os.name == "nt":
+        import _winapi
+        # chmod cannot remove read access on Windows. Deny sharing for the duration of the read.
+        handle = _winapi.CreateFile(str(path), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0)
+        try:
+            yield
+        finally:
+            _winapi.CloseHandle(handle)
+    else:
+        path.chmod(0o000)
+        try:
+            yield
+        finally:
+            path.chmod(0o600)
+
+
 @pytest.mark.parametrize("case", ["unreadable", "corrupt_json", "non_dict", "unknown_writer"])
 def test_running_turns_returns_none_when_marker_activity_is_unknown(tmp_path, monkeypatch, case):
     """An unreadable or invalid marker file, or a writer whose liveness is unknown, is unknown (None), not 0."""
@@ -957,7 +977,6 @@ def test_running_turns_returns_none_when_marker_activity_is_unknown(tmp_path, mo
 
     if case == "unreadable":
         path.write_text("{}", encoding="utf-8")
-        path.chmod(0o000)
     elif case == "corrupt_json":
         path.write_text("{not-json", encoding="utf-8")
     elif case == "non_dict":
@@ -966,11 +985,8 @@ def test_running_turns_returns_none_when_marker_activity_is_unknown(tmp_path, mo
         turn_marker.record_turn_start(home, "session-1", "hello")
         monkeypatch.setattr("hermes_cli.active_sessions._pid_liveness", lambda p, s: None)
 
-    try:
+    with _unreadable_marker(path) if case == "unreadable" else contextlib.nullcontext():
         assert SystemHost(home).running_turns(pid, None) is None
-    finally:
-        if case == "unreadable":
-            path.chmod(0o600)
 
 
 def test_unknown_turn_activity_blocks_and_reports_unknown_in_text_and_null_in_json(home, capsys, monkeypatch):
@@ -979,11 +995,10 @@ def test_unknown_turn_activity_blocks_and_reports_unknown_in_text_and_null_in_js
     path = turn_marker._marker_path(home)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{}", encoding="utf-8")
-    path.chmod(0o000)
 
     host = FakeHost(home)
     monkeypatch.setattr(host, "running_turns", SystemHost.running_turns.__get__(host, SystemHost))
-    try:
+    with _unreadable_marker(path):
         assert engine.cmd_apply(host, _args(dry_run=True)) == engine.EXIT_BLOCKED
         text = capsys.readouterr().out
         assert "running turns: unknown" in text and "--force-interrupt" in text
@@ -994,8 +1009,6 @@ def test_unknown_turn_activity_blocks_and_reports_unknown_in_text_and_null_in_js
 
         code, out = _plan(host, capsys, force_interrupt=True)
         assert code == engine.EXIT_OK and out["plan"]["running_turns"] is None
-    finally:
-        path.chmod(0o600)
 
 
 # --- review round 1: a by-hand move passes the same target checks as an automatic one
@@ -1163,11 +1176,25 @@ def test_a_unit_that_picks_a_profile_on_its_command_line_blocks(home, capsys):
     assert any("picks a profile" in b and "Identify the owner" in b for b in out["plan"]["blockers"])
 
 
-def test_the_default_home_is_the_accounts_not_the_shells_root(tmp_path, monkeypatch):
-    """A shell pinned to a custom root does not make that root the service account's default home."""
+@pytest.fixture
+def service_account_home(monkeypatch, tmp_path):
+    # The unit being planned belongs to a POSIX account, even when pytest runs on Windows.
+    if os.name == "nt":
+        import sys
+        account = tmp_path / "service-account"
+        monkeypatch.setenv("LOGNAME", "u")
+        monkeypatch.setitem(sys.modules, "pwd", SimpleNamespace(
+            getpwnam={"u": SimpleNamespace(pw_dir=str(account))}.__getitem__))
+        monkeypatch.setattr("hermes_constants.sys", SimpleNamespace(platform="linux"))
+        return account
     import getpass
     import pwd
-    account = Path(pwd.getpwnam(getpass.getuser()).pw_dir) / ".hermes"
+    return Path(pwd.getpwnam(getpass.getuser()).pw_dir)
+
+
+def test_the_default_home_is_the_accounts_not_the_shells_root(tmp_path, monkeypatch, service_account_home):
+    """A shell pinned to a custom root does not make that root the service account's default home."""
+    account = service_account_home / ".hermes"
     custom = tmp_path / "custom-root"
     custom.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(custom))
@@ -1351,10 +1378,8 @@ def test_environment_file_lines_systemd_reads_differently_for_the_home_variables
     assert problem and str(unit_env) in problem
 
 
-def test_a_units_default_home_follows_its_own_home_and_suffix():
-    import getpass
-    import pwd
-    account = Path(pwd.getpwnam(getpass.getuser()).pw_dir)
+def test_a_units_default_home_follows_its_own_home_and_suffix(service_account_home):
+    account = service_account_home
 
     assert SystemHost(account / ".hermes").default_home({"HOME": "/srv/svc"}) is False
     assert SystemHost(Path("/srv/svc/.hermes")).default_home({"HOME": "/srv/svc"}) is True
@@ -1608,7 +1633,7 @@ def test_the_marker_reader_lists_every_file_that_makes_activity_unknown(home):
 
     host = SystemHost(home)
     assert host.running_turns(_BACKEND_PID, None) is None  # the contract the apply path reads
-    assert host.unknown_turn_files(_BACKEND_PID, None) == [str(p) for p in paths]
+    assert [Path(p) for p in host.unknown_turn_files(_BACKEND_PID, None)] == paths
 
 
 def test_a_readable_marker_set_lists_no_file(home):
@@ -1626,7 +1651,7 @@ def test_the_unknown_activity_blocker_says_how_it_clears_and_names_each_file(hom
     assert code == engine.EXIT_BLOCKED and out["plan"]["running_turns"] is None
     (blocker,) = [b for b in out["plan"]["blockers"] if "Cannot tell whether turns are running" in b]
     assert "confirm it is idle, then re-run with --force-interrupt" in blocker
-    assert all(str(p) in blocker for p in paths), blocker
+    assert all(os.path.normcase(str(p)) in os.path.normcase(blocker) for p in paths), blocker
     assert _PROMPT not in json.dumps(out)
 
 
@@ -1841,7 +1866,7 @@ def _system_unit_steps(home, capsys):
 
 
 def test_the_by_hand_recipe_copies_only_what_the_env_file_lacks(home, capsys):
-    env = home / ".env"
+    env = f"{home}/.env"  # the fake systemd host renders a POSIX recipe
     (copy_all,) = _system_unit_steps(home, capsys)
     assert copy_all.startswith(f"# copy HERMES_DASHBOARD_BASIC_AUTH_PASSWORD, HERMES_DASHBOARD_BASIC_AUTH_SECRET, "
                                f"HERMES_DASHBOARD_BASIC_AUTH_USERNAME from the old launcher's environment into {env}")
