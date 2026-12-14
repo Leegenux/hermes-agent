@@ -16,6 +16,7 @@ import signal
 import time
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
+from functools import partial
 from pathlib import Path
 from agent.i18n import t
 from gateway.config import Platform
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("gateway.run")
 # What adapters' ``get_chat_info`` reports for a chat every member reads (a handoff home that is no DM).
 _HANDOFF_SHARED_CHAT_TYPES = frozenset({"group", "channel", "forum", "room", "supergroup", "thread"})
+_SEND_PATH_RECOVERY_DEBOUNCE_SECONDS = 1.0
 
 
 def recover_left_core_in(home: Path, *, hydrate_secrets: bool = True) -> list[str]:
@@ -332,9 +334,12 @@ class GatewayStartupMixin:
         claimed = await self._claim_pending_obligations()
 
         async def _boot_sends() -> None:
-            await self._send_restart_notification()
+            requester = await self._send_restart_notification()
             if planned_restart_notification_pending:
                 await self._replay_pending_planned_restart_notification()
+            else:
+                with _log_suppressed(logging.WARNING, "Ordinary-start home notification failed"):
+                    await self._send_ordinary_start_notice(skip_targets={requester} if requester else set())
             await self._redeliver_claimed_obligations(claimed)
 
         boot_task = asyncio.create_task(_boot_sends())
@@ -486,7 +491,9 @@ class GatewayStartupMixin:
         # No early return on an empty claim: the boot sweep may have ADOPTED flood-refused rows that are
         # not due yet, and those still need their timer armed below.
         try:
-            from gateway.delivery_ledger import RECOVERED_MARKER, mark_delivered, mark_failed
+            from gateway.delivery_ledger import (
+                RECOVERED_MARKER, is_reconnect_only, mark_delivered, mark_failed, obligation_dispatch_allowed,
+            )
         except Exception:
             logger.debug("delivery ledger import failed", exc_info=True)
             return 0
@@ -504,6 +511,8 @@ class GatewayStartupMixin:
                 content = row.get("marker", RECOVERED_MARKER) + content
             metadata = {"thread_id": row["thread_id"]} if row.get("thread_id") else None
             try:
+                if not await asyncio.to_thread(obligation_dispatch_allowed, row["obligation_id"]):
+                    continue
                 result = await adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata)
             except Exception as send_err:
                 logger.warning("obligation %s: redelivery send raised: %s", row["obligation_id"], send_err)
@@ -517,9 +526,12 @@ class GatewayStartupMixin:
                         row["platform"], row["chat_id"], row["obligation_id"], row["attempts"],
                     )
                 else:
-                    await asyncio.to_thread(
-                        mark_failed, row["obligation_id"], str(getattr(result, "error", "") or "send failed")
-                    )
+                    error = str(getattr(result, "error", "") or "send failed")
+                    await asyncio.to_thread(mark_failed, row["obligation_id"], error)
+                    if is_reconnect_only(error):
+                        live_adapter = self._authorization_adapter(Platform(row["platform"]), row.get("profile") or "default")
+                        if live_adapter is not None:
+                            self._schedule_send_path_recovery(live_adapter, reason="failed-finalized")
         # Whatever is still waiting on a flood penalty or a retry backoff (adopted at boot, skipped as not
         # yet due, refused again just now) gets a timer, so no rejected reply waits for the next restart.
         with _log_suppressed(logging.DEBUG, "arming flood redelivery timers failed", exc_info=True):
@@ -600,6 +612,90 @@ class GatewayStartupMixin:
             await asyncio.to_thread(lambda: [release_runtime_claim(
                 row["obligation_id"], row.get("last_error") or "send_path_degraded") for row in owned])
             raise
+
+    def _schedule_send_path_recovery(self, adapter, *, reason: str = "recovered") -> None:
+        """Coalesce Telegram recovery notifications into an asynchronous ledger sweep."""
+        if getattr(adapter, "platform", None) != Platform.TELEGRAM:
+            return
+
+        platform = adapter.platform
+        profile = getattr(adapter, "_owner_profile", None) or "default"
+        key = (platform.value, profile)
+
+        def eligible(candidate) -> bool:
+            return (getattr(self, "_running", False) and not getattr(self, "_draining", False)
+                    and getattr(candidate, "is_connected", False)
+                    and not getattr(candidate, "has_fatal_error", False)
+                    and not getattr(candidate, "send_path_degraded", False)
+                    and self._authorization_adapter(platform, profile) is candidate)
+
+        if not eligible(adapter):
+            return
+
+        jobs = getattr(self, "_send_path_recovery_jobs", None)
+        if jobs is None:
+            jobs = self._send_path_recovery_jobs = {}
+        entry = jobs.get(key)
+        if entry is not None and not entry["task"].done():
+            if entry["adapter"] is not adapter:
+                previous = getattr(entry["adapter"], "_background_tasks", None)
+                if isinstance(previous, set):
+                    previous.discard(entry["task"])
+                tasks = getattr(adapter, "_background_tasks", None)
+                if isinstance(tasks, set):
+                    self._track_task_in(tasks, entry["task"])
+            entry.update(adapter=adapter, reason=reason)
+            entry["wake"].set()
+            return
+
+        wake = asyncio.Event()
+        entry = {"adapter": adapter, "reason": reason, "wake": wake, "task": None}
+        jobs[key] = entry
+
+        async def run():
+            while True:
+                wake.clear()
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=_SEND_PATH_RECOVERY_DEBOUNCE_SECONDS)
+                    continue
+                except TimeoutError:
+                    pass
+
+                candidate = entry["adapter"]
+                if not eligible(candidate):
+                    return
+                from gateway.run import _profile_runtime_scope
+                from gateway.run_adapters import UNRESOLVED_PROFILE_HOME
+
+                profile_home = None if profile == "default" else self._routed_profile_home(profile)
+                if profile_home is UNRESOLVED_PROFILE_HOME:
+                    return
+                with self._scope_or_null(partial(_profile_runtime_scope, hydrate_secrets=False), profile_home):
+                    if not eligible(candidate):
+                        return
+                    logger.info("Send-path recovery sweep begin platform=%s profile=%s reason=%s",
+                                platform.value, profile, entry["reason"])
+                    delivered = await self._redeliver_failed_obligations_for_platform(platform, profile=profile)
+                    logger.info("Send-path recovery sweep end platform=%s profile=%s delivered=%d",
+                                platform.value, profile, delivered)
+                if not wake.is_set():
+                    return
+
+        task = asyncio.create_task(run(), name=f"send-path-recovery:{key[0]}:{key[1]}")
+        entry["task"] = task
+        self._retain_background_task(task)
+        # Profile shutdown must cancel in-flight claims even if the gateway keeps running.
+        tasks = getattr(adapter, "_background_tasks", None)
+        if isinstance(tasks, set):
+            self._track_task_in(tasks, task)
+        report_failure = self._late_failure_callback(f"send-path recovery worker failed for {key[0]}:{key[1]}")
+
+        def retire(finished):
+            if jobs.get(key) is entry:
+                jobs.pop(key, None)
+            report_failure(finished)
+
+        task.add_done_callback(retire)
 
     def _resume_pending_candidates(self, platform=None) -> Optional[list]:
         from gateway.run_restored_delivery import resume_pending_candidates
