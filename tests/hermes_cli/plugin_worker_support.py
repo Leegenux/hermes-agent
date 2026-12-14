@@ -158,7 +158,7 @@ def boot(plugin_world, monkeypatch):
 
         def lease_for_boot(environment):
             release = lease(environment)
-            if not environment.is_relative_to(plugin_world.root):
+            if not environment.resolve().is_relative_to(plugin_world.root):
                 return release
             releases.add(release)
 
@@ -176,7 +176,8 @@ def boot(plugin_world, monkeypatch):
 
     yield run_from
     for name, module in list(sys.modules.items()):
-        if str(getattr(module, "__file__", None) or "").startswith(str(plugin_world.root)):
+        file = getattr(module, "__file__", None)
+        if file and Path(file).is_relative_to(plugin_world.root):
             del sys.modules[name]
     if os.name == "nt":
         for release in releases:
@@ -191,7 +192,7 @@ def plugin_world(tmp_path, monkeypatch, isolated_python, request):
         # Shorten only the PM workspace. Pytest's normal home still owns the session log handles.
         workspace = tempfile.TemporaryDirectory(prefix="pw-")
         request.addfinalizer(workspace.cleanup)
-        tmp_path = Path(workspace.name)
+        tmp_path = Path(workspace.name).resolve()
     world = PluginWorld(tmp_path)
     uv = shutil.which("uv")
     assert uv, "real uv is required for the plugin lifecycle"
