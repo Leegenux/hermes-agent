@@ -9,6 +9,7 @@ held only the early snapshot.
 
 import contextlib
 import threading
+from types import SimpleNamespace
 
 from persistence.conversation.messages import ConversationRequest, NewMessage, stamp_live
 from persistence_assembly import open_persistence, profile_scope
@@ -113,7 +114,8 @@ def _immediate_thread(monkeypatch) -> None:
         def start(self):
             self._target()
 
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    monkeypatch.setattr(server, "threading", SimpleNamespace(**{**vars(threading), "Thread": _ImmediateThread}))
+    monkeypatch.setattr("agent.memory_provider.spawn_context_thread", lambda target, **_: _ImmediateThread(target))
 
 
 def _desktop_prompt(db, session, monkeypatch, text: str = "continue on desktop") -> list:

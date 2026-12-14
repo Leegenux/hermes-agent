@@ -11,6 +11,7 @@ Modeled on tests/tui_gateway/test_slash_worker_sys_path.py's subprocess pattern.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -32,35 +33,33 @@ sys.meta_path.insert(0, _BlockPatchStdout())
 """
 
 
-def _import_cli_without_patch_stdout():
-    code = _BLOCKER + "import cli\n"
+def _run_child(tmp_path, code):
+    env = {"PYTHONPATH": str(PROJECT_ROOT), "PATH": "", "HOME": str(tmp_path),
+           "HERMES_HOME": str(tmp_path / ".hermes")}
+    if os.name == "nt":
+        env["USERPROFILE"] = str(tmp_path)
+        for name in ("SystemRoot", "WINDIR"):
+            if name in os.environ:
+                env[name] = os.environ[name]
     return subprocess.run(
-        [sys.executable, "-c", code],
+        [sys.executable, "-c", _BLOCKER + code],
         capture_output=True,
         text=True,
-        env={"PYTHONPATH": str(PROJECT_ROOT), "PATH": "", "HOME": str(Path.home())},
+        env=env,
         cwd=str(PROJECT_ROOT),
         check=False,
     )
 
 
-def test_cli_imports_without_patch_stdout():
-    proc = _import_cli_without_patch_stdout()
+def test_cli_imports_without_patch_stdout(tmp_path):
+    proc = _run_child(tmp_path, "import cli\n")
     assert proc.returncode == 0, proc.stderr
 
 
-def test_cli_patch_stdout_falls_back_to_nullcontext():
-    code = _BLOCKER + (
+def test_cli_patch_stdout_falls_back_to_nullcontext(tmp_path):
+    proc = _run_child(tmp_path, (
         "import cli, contextlib\n"
         "assert cli.patch_stdout is contextlib.nullcontext, cli.patch_stdout\n"
         "assert callable(cli.HermesCLI)\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        env={"PYTHONPATH": str(PROJECT_ROOT), "PATH": "", "HOME": str(Path.home())},
-        cwd=str(PROJECT_ROOT),
-        check=False,
-    )
+    ))
     assert proc.returncode == 0, proc.stderr
