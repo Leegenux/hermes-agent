@@ -79,7 +79,8 @@ def tree(tmp_path, monkeypatch):
     invalidate_check_fn_cache()
     _clear_tool_defs_cache()
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db_path = home / "state.db"
+    db = SessionDB(db_path=db_path)
     root = AIAgent(
         session_db=db, model="test-model", provider="openai-compat", api_key="test",
         base_url="http://127.0.0.1:1/v1", max_iterations=4,
@@ -96,7 +97,7 @@ def tree(tmp_path, monkeypatch):
             status="running",
             _interrupt_requested=False,
             _delegate_root_session_id=root_sid,
-            _delegate_profile_key=str(db.db_path),
+            _delegate_profile_key=str(db_path),
             _delegate_inbox=[],
             _delegate_inbox_lock=threading.Lock(),
             _session_db=db,
@@ -118,7 +119,10 @@ def tree(tmp_path, monkeypatch):
 
     sibling = _child("sa-0-sibling", root_session_id, "sibling-session")
     foreign = _child("sa-0-foreign", "foreign-root-session", "foreign-session")
-    return SimpleNamespace(root=root, sibling=sibling, foreign=foreign, db=db)
+    try:
+        yield SimpleNamespace(root=root, sibling=sibling, foreign=foreign, db_path=db_path)
+    finally:
+        db.close()
 
 
 @DISPATCH_PATHS
@@ -154,7 +158,7 @@ def test_send_is_accepted_and_readable_in_the_sibling_inbox(tree, run):
     assert inbox[0]["sender_id"] == "lead"
     assert inbox[0]["content"] == "hello sibling"
 
-    durable = get_message(str(tree.db.db_path), "msg-dispatch-1")
+    durable = get_message(str(tree.db_path), "msg-dispatch-1")
     assert durable is not None and durable["state"] == "accepted", durable
     assert durable["sender_id"] == "lead" and durable["recipient_id"] == "sa-0-sibling"
 
