@@ -25,8 +25,14 @@ def dispatch_profile(tmp_path, monkeypatch):
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.setattr(dispatch, "_memory_pressure_level", lambda: "normal")
     monkeypatch.setattr(dispatch, "_restart_safe_worker_argv", lambda task, command: command)
+    # Windows retains Popen objects for polling on the next dispatch tick.
+    monkeypatch.setattr(dispatch, "_live_worker_procs", {})
     spawned = []
-    monkeypatch.setattr("subprocess.Popen", lambda command, **kw: spawned.append(command) or SimpleNamespace(pid=424242))
+    def spawn(command, **kw):
+        spawned.append(command)
+        return SimpleNamespace(pid=424242, poll=lambda: None)
+
+    monkeypatch.setattr("subprocess.Popen", spawn)
     kb.create_board("work")
     return profile, spawned
 
