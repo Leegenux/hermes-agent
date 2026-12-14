@@ -16,6 +16,11 @@ function fixture() {
   const payload = path.join(directory, 'resources', 'agent-payload')
   const binary = path.join(payload, 'tools', 'uv', 'uv.exe')
   fs.mkdirSync(path.dirname(binary), { recursive: true })
+  const asar = path.join(directory, 'resources', 'app.asar')
+  fs.writeFileSync(asar, 'stub archive')
+  fs.mkdirSync(path.join(`${asar}.unpacked`, 'dist'), { recursive: true })
+  fs.writeFileSync(path.join(`${asar}.unpacked`, 'dist', 'electron-main.mjs'),
+    String.raw`const re = /HERMES_(?:BACKEND|DASHBOARD)_READY[^\n]*port=(\d+)/m`)
   // A truncated PE certificate table is a sanitizer input, not an executable.
   const pe = Buffer.alloc(392)
   pe.write('MZ')
