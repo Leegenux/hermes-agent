@@ -1,6 +1,5 @@
 """Tests for tools/file_operations.py — deny list, result dataclasses, helpers."""
 
-import base64
 import os
 import pytest
 import shutil
@@ -9,7 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from tests.tools.file_ops_fakes import READ_SENTINEL_RE, compound_read_output
-from tools.environments.local import _find_bash, LocalEnvironment
+from tools.environments.local import _find_bash, _msys_to_windows_path, LocalEnvironment
 from agent.file_safety import is_write_denied as _is_write_denied
 from tools.file_operations_common import SearchMatch
 from tools.file_operations import (
@@ -378,7 +377,7 @@ class TestSearchFilesIncludesDirectories:
         result = ops.search("vault", path=str(root), target="files")
 
         assert result.error is None
-        assert str(empty_dir) in result.files
+        assert str(empty_dir) in [_msys_to_windows_path(p) for p in result.files]
 
     @pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
     @pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
@@ -395,8 +394,9 @@ class TestSearchFilesIncludesDirectories:
         result = ops.search("*dir", path=str(root), target="files")
 
         assert result.error is None
-        assert str(visible_dir) in result.files
-        assert str(ignored_dir) not in result.files
+        paths = [_msys_to_windows_path(p) for p in result.files]
+        assert str(visible_dir) in paths
+        assert str(ignored_dir) not in paths
 
     @pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
     def test_rg_sorts_files_and_directories_before_pagination(self, tmp_path):
@@ -420,7 +420,7 @@ class TestSearchFilesIncludesDirectories:
         result = ops.search("*", path=str(root), target="files", limit=1)
 
         assert result.error is None
-        assert result.files == [str(newer_dir)]
+        assert [_msys_to_windows_path(p) for p in result.files] == [str(newer_dir)]
         assert result.truncated is True
 
     def test_find_target_files_includes_matching_empty_directory(self, tmp_path, monkeypatch):
@@ -639,6 +639,7 @@ class TestPatchReplacePostWriteVerification:
 # Atomic write: umask-default permissions for new files
 # =========================================================================
 
+@pytest.mark.platforms("posix")
 class TestAtomicWriteNewFilePermissions:
     """_atomic_write should apply umask-default perms to new files (not 0600)."""
 
@@ -682,6 +683,22 @@ class TestAtomicWriteNewFilePermissions:
         assert dest.stat().st_mode & 0o777 == 0o755
 
 
+@pytest.mark.platforms('windows')
+def test_atomic_write_uses_native_replacement_under_git_bash(tmp_path):
+    workspace = tmp_path / 'writes'
+    workspace.mkdir()
+    ops = ShellFileOperations(make_real_subprocess_env(str(workspace)))
+    dest = workspace / 'atomic file.txt'
+    assert ops.write_file(str(dest), 'first\n').error is None
+    assert dest.read_bytes() == b'first\n'
+    original = dest.stat().st_ino
+    assert ops.write_file(str(dest), 'updated\n').error is None
+    assert dest.read_bytes() == b'updated\n'
+    assert dest.stat().st_ino != original
+    assert list(workspace.iterdir()) == [dest]
+
+
+@pytest.mark.require_symlinks
 class TestAtomicWriteThroughSymlink:
     """_atomic_write must edit a symlink's target, not replace the link.
 
