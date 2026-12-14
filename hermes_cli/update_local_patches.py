@@ -1,4 +1,5 @@
 """Pre-swap adapter for required source patches; coordination lives outside the checkout."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -11,6 +12,15 @@ def enabled(root: Path) -> bool:
     kit = Path(root).resolve().parent / 'patches/replay-kit'
     return any((kit / name).exists() for name in (
         'native-binding.json', 'native-update-pending.json'))
+
+
+def registered_paths(root: Path, head: str) -> set[str]:
+    """Files the current replay owns, including local additions absent upstream."""
+    kit = Path(root).resolve().parent / 'patches/replay-kit'
+    selected = kit / f'manifest-{head}.json'
+    manifest = selected if selected.is_file() else kit / 'manifest.json'
+    entries = json.loads(manifest.read_text(encoding='utf-8'))['entries']
+    return {path.casefold() for entry in entries for path in entry['paths']}
 
 
 def _run(root: Path, phase: str, *, target: str | None = None) -> None:

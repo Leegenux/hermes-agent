@@ -1966,7 +1966,7 @@ def _cmd_update_impl_body(args, gateway_mode: bool):
                 held_message = f"✓ Holding at this build until a newer {channel} release ships."
         _refuse_before_commit_point(git_cmd, target_ref, _windows_gateway_resume)
         selected = None
-        if _local_patches.enabled(_m().PROJECT_ROOT) and not (is_fork and not release_sha):
+        if _local_patches.enabled(_m().PROJECT_ROOT):
             selected = _resolved_commit(git_cmd, target_ref or f"origin/{branch}")
             try:
                 _local_patches.check_target(_m().PROJECT_ROOT, selected)

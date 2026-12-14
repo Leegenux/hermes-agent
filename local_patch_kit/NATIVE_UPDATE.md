@@ -12,7 +12,7 @@ This integration does not add a second updater, alias, persistent PATH edit or r
 
 Before the update pauses gateways or changes source, the integration checks its installation binding, inventories dirty/untracked paths against the active manifest and verifies the currently required patch set. Unknown edits or missing patches refuse the update. It writes a pending record outside the checkout with manifest, replay-driver, guard and binding hashes, plus updater PID and creation identity.
 
-After fetching a release or a non-fork branch, the updater reads the selected commit's registered files into a temporary directory and rehearses the matching patch set there. A conflict stops the update before stashing or moving the source checkout. A fork branch sync resolves its upstream later and uses the post-move check only.
+After fetching a release or branch, the updater reads the selected commit's registered files into a temporary directory and rehearses the matching patch set there. A conflict stops the update before stashing or moving the source checkout. The scoped stash includes registered local additions even when the destination has no corresponding file. If a fork subsequently fetches upstream/main, it checks that commit separately before the optional fast-forward.
 
 After the source move and native stash settlement, but before the new completion process starts, the pre-swap adapter calls the external replay driver. It verifies the entire registered set again and clears the pending record only after success. The adapter and launcher changes themselves are registered patches.
 
