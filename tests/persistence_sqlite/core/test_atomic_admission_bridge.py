@@ -15,6 +15,34 @@ def owned(tmp_path):
         yield raw_holder(store), store.runtime.begin_epoch(instance_id="owner")
 
 
+def test_worker_receipts_replay_until_read_compaction(owned):
+    from persistence.sqlite.workers._executions import register_worker_execution
+
+    db, epoch = owned
+    worker = dict(epoch=epoch, execution_id="worker", session_id="s", generation=0)
+    register_worker_execution(db, **worker, kind="compute", adoption_secret="receipt-fixture")
+    calls = []
+
+    def apply(sequence, operation, payload):
+        def handle(holder, conn, sid, data):
+            calls.append(operation)
+            return data
+
+        return rt.apply_worker_receipt(db, **worker, sequence=sequence, operation=operation,
+                                       payload=payload, handlers={operation: handle})
+
+    read = {"messages": [{"role": "user", "content": "sample"}]}
+    assert apply(1, "compression.history", read) == read
+    assert apply(1, "compression.history", read) == read
+    assert apply(2, "execution.finish", {"done": True}) == {"done": True}
+    assert apply(2, "execution.finish", {"done": True}) == {"done": True}
+    with pytest.raises(rt.RuntimeStoreError, match="stale_generation"):
+        apply(1, "compression.history", read)
+    with pytest.raises(rt.RuntimeStoreError, match="admission_conflict"):
+        apply(1, "compression.history", {"messages": []})
+    assert calls == ["compression.history", "execution.finish"]
+
+
 def args(epoch, request="next", payload=None, session="s"):
     return dict(
         epoch=epoch,
