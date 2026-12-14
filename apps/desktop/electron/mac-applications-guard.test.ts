@@ -797,8 +797,11 @@ describe('bundle version parsing and comparison', () => {
     fs.mkdirSync(path.join(bundleDir, 'Contents'), { recursive: true })
     fs.writeFileSync(path.join(bundleDir, 'Contents', 'Info.plist'), xml, 'utf8')
 
-    expect(readBundleShortVersion(bundleDir)).toBe('0.24.0-canary.20261124')
-    expect(readBundleShortVersion(path.join(root, 'Missing.app'))).toBeNull()
+    const readPlist = (file: string, encoding: BufferEncoding): string =>
+      fs.readFileSync(path.join(root, path.posix.relative('/Applications', file)), encoding)
+
+    expect(readBundleShortVersion('/Applications/Hermes Agent.app', readPlist)).toBe('0.24.0-canary.20261124')
+    expect(readBundleShortVersion('/Applications/Missing.app', readPlist)).toBeNull()
   })
 
   it('compares release, prerelease, numeric prerelease, and build-metadata versions', () => {
