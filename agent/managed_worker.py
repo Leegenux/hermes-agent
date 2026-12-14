@@ -535,24 +535,33 @@ def hello():
 
 
 def _claim_stdin_control():
-    """Control frames come from a private dup of stdin, and on Windows fd 0 is left on NUL.
+    """Control frames come from a private, non-inheritable dup of stdin; fd 0 is left on NUL.
 
-    A blocking read on fd 0 holds the UCRT per-fd lock for the whole time it waits, and any native
-    DLL init that probes stdin (libgfortran's ``init_units`` inside numpy's OpenBLAS, reached from
-    ``mem0 -> qdrant_client -> numpy``) then waits on that lock forever (#142271). The owner sends
-    nothing until the worker reports ready, so the parked read never completes.
+    The owner keeps the control pipe's write end open for the whole run, so anything else holding
+    the pipe blocks on it instead of seeing EOF. A child started without ``stdin=`` gets fd 0 (and
+    on Windows a duplicate of ``STD_INPUT_HANDLE``): ``git rev-parse`` from the version probe never
+    returned and the worker hung before its first model call (#152551, #146955). On Windows a
+    blocking read on fd 0 also holds the UCRT per-fd lock, so a native DLL init that probes stdin
+    (libgfortran inside numpy, reached from ``mem0 -> qdrant_client``) waits on it forever (#142271).
 
     The returned stream is this process's for its whole life: the reader may still be parked in it
     when the process ends, so nothing closes it (a close would hand its fd number to the next open).
     """
-    stream = os.fdopen(os.dup(sys.stdin.fileno()), 'rb')  # windows-footgun: ok — binary control frames
-    if sys.platform == 'win32':
+    stream = os.fdopen(os.dup(sys.stdin.fileno()), 'rb')  # windows-footgun: ok — binary control frames; os.dup is non-inheritable
+    try:
+        null_fd = os.open(os.devnull, os.O_RDONLY)
         try:
-            with open(os.devnull, 'rb') as devnull:
-                os.dup2(devnull.fileno(), sys.stdin.fileno())  # windows-footgun: ok — the private dup above owns the pipe
-        except BaseException:
-            stream.close()  # fd 0 still on the control pipe: give the dup back instead of leaking it while raising
-            raise
+            os.dup2(null_fd, sys.stdin.fileno())
+        finally:
+            os.close(null_fd)
+    except BaseException:
+        stream.close()  # fd 0 still on the control pipe: give the dup back instead of leaking it while raising
+        raise
+    if sys.platform == 'win32':
+        import ctypes
+        import msvcrt
+        # Popen hands a child without stdin= GetStdHandle(STD_INPUT_HANDLE), not fd 0.
+        ctypes.windll.kernel32.SetStdHandle(-10, msvcrt.get_osfhandle(0))  # type: ignore[attr-defined]  # STD_INPUT_HANDLE
     return stream
 
 

@@ -49,14 +49,6 @@ def test_stdin_control_disarms_fd0_and_keeps_frames_readable():
     assert seen["frame"] == "7", "the control channel broke when fd 0 was disarmed"
 
 
-@pytest.mark.platforms("linux", "macos")
-def test_stdin_control_keeps_fd0_on_posix():
-    """POSIX has no per-fd loader lock to dodge, so fd 0 stays as the owner passed it."""
-    seen = _probe()
-    assert seen["fd0_is_pipe"] == "True"
-    assert seen["frame"] == "7"
-
-
 def test_worker_controls_reads_the_given_stream():
     """The reader honours the stream handed to it instead of reaching for sys.stdin itself."""
     class _Channel:
@@ -75,25 +67,6 @@ class _FakeStdin:
 
     def fileno(self):
         return self._fd
-
-
-def test_the_posix_branch_leaves_fd0_alone_and_still_reads_frames(monkeypatch):
-    """The fd-0 surgery is the Windows workaround; off Windows the owner's stdin stays intact."""
-    read_fd, write_fd = os.pipe()
-    monkeypatch.setattr(sys, "stdin", _FakeStdin(read_fd))
-    monkeypatch.setattr(sys, "platform", "linux")
-
-    stream = _claim_stdin_control()
-    try:
-        os.fstat(read_fd)  # still the owner's pipe, not replaced or closed
-        assert stream.fileno() != read_fd, "the claim re-used the owner's descriptor"
-        os.write(write_fd, b'{"n": 11}\n{"n": 12}\n')
-        assert read_frame(stream)["n"] == 11
-        assert read_frame(stream)["n"] == 12
-    finally:
-        stream.close()
-        os.close(read_fd)
-        os.close(write_fd)
 
 
 def test_each_claim_owns_a_distinct_fd_and_releases_it(monkeypatch):
