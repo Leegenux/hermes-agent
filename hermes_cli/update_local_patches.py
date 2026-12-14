@@ -14,11 +14,22 @@ def enabled(root: Path) -> bool:
         'native-binding.json', 'native-update-pending.json'))
 
 
-def registered_paths(root: Path, head: str) -> set[str]:
-    """Files the current replay owns, including local additions absent upstream."""
+def _manifest_for(root: Path, head: str) -> Path:
     kit = Path(root).resolve().parent / 'patches/replay-kit'
     selected = kit / f'manifest-{head}.json'
-    manifest = selected if selected.is_file() else kit / 'manifest.json'
+    return selected if selected.is_file() else kit / 'manifest.json'
+
+
+def changes_manifest(root: Path, before: str | None, after: str | None) -> bool:
+    """An older managed copy from the stash must not replace the ported version."""
+    if not before or not after:
+        raise RuntimeError('Cannot select the patch manifests for stash settlement')
+    return _manifest_for(root, before) != _manifest_for(root, after)
+
+
+def registered_paths(root: Path, head: str) -> set[str]:
+    """Files the current replay owns, including local additions absent upstream."""
+    manifest = _manifest_for(root, head)
     entries = json.loads(manifest.read_text(encoding='utf-8'))['entries']
     return {path.casefold() for entry in entries for path in entry['paths']}
 

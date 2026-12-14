@@ -88,6 +88,35 @@ def update_tree(tmp_path, monkeypatch):
                            args=args, resumed=resumed, requests=requests, plans=plans)
 
 
+def test_native_stable_replaces_managed_addition_and_preserves_previous_copy(update_tree, monkeypatch):
+    import hashlib
+    import shutil
+
+    t = update_tree
+    _publish_stable(monkeypatch, t)
+    home = t.clone.parent
+    kit = home / 'patches/replay-kit'
+    kit.mkdir(parents=True)
+    (kit / 'native-binding.json').write_text(json.dumps({'root': str(t.clone)}))
+    (home / 'bin').mkdir()
+    source = Path(__file__).resolve().parents[2] / 'local_patch_kit'
+    shutil.copy2(source / 'replay.py', home / 'bin/reapply_local_patches.py')
+    shutil.copy2(source / 'native_guard.py', home / 'bin/native_patch_guard.py')
+    for manifest, value in [('manifest.json', 'original'), (f'manifest-{t.wanted}.json', 'ported')]:
+        patch = (f'diff --git a/add.py b/add.py\nnew file mode 100644\n--- /dev/null\n+++ b/add.py\n'
+                 f'@@ -0,0 +1 @@\n+version = "{value}"\n').encode()
+        (kit / f'{value}.patch').write_bytes(patch)
+        entry = dict(id='local', patch=f'{value}.patch', sha256=hashlib.sha256(patch).hexdigest(), paths=['add.py'])
+        (kit / manifest).write_text(json.dumps(dict(version=1, entries=[entry])))
+    (t.clone / 'add.py').write_text('version = "original"\n')
+    cli_main.cmd_update(t.args)
+    assert git(t.clone, 'rev-parse', 'HEAD') == t.wanted
+    assert (t.clone / 'add.py').read_text() == 'version = "ported"\n'
+    assert git(t.clone, 'show', 'stash@{0}^3:add.py') == 'version = "original"'
+    assert not (kit / 'native-update-pending.json').exists()
+    assert len(t.requests) == 1
+
+
 def _publish_stable(monkeypatch, t):
     """stable = the latest published GitHub release; its resolver pins t.wanted (v1.1.0)."""
     from hermes_cli import source_releases

@@ -20,7 +20,7 @@ Emergency resume keeps the existing checkout-integrity gate, then checks require
 
 ## Crossing a release that needs ported patches
 
-Stage the ported set as `patches/replay-kit/manifest-<target commit>.json` plus its payloads before updating, and pass `--keep-stash` so the old patches stay parked instead of being re-applied onto the new code. Preparation and completion both use the guard's current-HEAD selection: the matching staged set when present, otherwise `manifest.json`, which fails closed if it is incompatible. The manual entry uses this same selection. Promoting a verified staged set to `manifest.json` is separate maintenance: obtain approval, confirm there is no pending update, and back up the original main manifest before replacing it; staged-file retirement is not required merely to run manual recovery.
+Stage the ported set as `patches/replay-kit/manifest-<target commit>.json` plus its payloads before updating. When the selected manifest changes, the default update keeps the previous managed files in the Git stash and replays the target set. Explicit discard and `--keep-stash` policies still apply. Preparation, completion and manual recovery select the manifest matching the checked-out commit, falling back to `manifest.json` and stopping on conflicts. Back up the default manifest and check for pending updates before a separately authorized promotion.
 
 ## Interrupted-update protection
 

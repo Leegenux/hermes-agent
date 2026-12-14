@@ -1161,6 +1161,13 @@ def _pull_updates(
             elif keep_stash:
                 # --keep-stash (desktop updater): leave edits parked rather than re-apply silently.
                 _m()._park_stashed_changes(auto_stash_ref)
+            elif _local_patches.enabled(_m().PROJECT_ROOT) and _local_patches.changes_manifest(
+                    _m().PROJECT_ROOT, pre_sync_sha or pre_pull_sha, _capture_head_sha(git_cmd, _m().PROJECT_ROOT)):
+                # Preparation verified every local edit belongs to the old manifest. Reapplying
+                # that stash now would overwrite the new manifest's targets before replay.
+                from hermes_cli.update_cmd_stash import _record_stash_disposition
+                print(f"  Keeping previous local patches in {auto_stash_ref} for the manifest transition.")
+                _record_stash_disposition('parked', auto_stash_ref, 'target patch manifest selected', chosen=True)
             else:
                 _m()._restore_stashed_changes(
                     git_cmd, _m().PROJECT_ROOT, auto_stash_ref, prompt_user=prompt_for_restore,
