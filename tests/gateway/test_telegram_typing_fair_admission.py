@@ -167,7 +167,8 @@ async def test_fast_refresh_checks_keep_the_network_timeout(monkeypatch):
     ('4242', {'thread_id': 22}), (4242, {'thread_id': 22}),
     ('4242', {'message_thread_id': 22}),
 ])
-async def test_paused_waiter_uses_the_original_pause_identity(setup, chat_id, metadata):
+@pytest.mark.parametrize('retry_paused', [False, True])
+async def test_paused_waiter_uses_the_original_pause_identity(setup, chat_id, metadata, retry_paused):
     from gateway.platforms.helpers import typing_pause_key
 
     obj, bot, clock = setup
@@ -176,5 +177,8 @@ async def test_paused_waiter_uses_the_original_pause_identity(setup, chat_id, me
     # Same key written by the turn lifecycle; it intentionally retains metadata value types.
     obj._typing_paused.add(typing_pause_key(chat_id, metadata))
     clock.now = 102.0
+    if retry_paused:
+        await obj.send_typing(chat_id, metadata)
+        assert bot.actions == [(100.0, 11)]
     await obj.send_typing('4242', {'thread_id': '11'})
     assert bot.actions == [(100.0, 11), (102.0, 11)]
