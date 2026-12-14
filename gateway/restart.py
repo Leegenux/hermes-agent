@@ -185,6 +185,12 @@ def resolve_launchd_capped_drain(
     return min(drain, max(budget - _seconds(cleanup_reserve_s), 0.0))
 
 
+def restart_forced(runner: object) -> bool:
+    """Read the scheduler's live force signal, including escalations during drain."""
+    event = getattr(runner, "_restart_force_event", None)
+    return event is not None and event.is_set() is True
+
+
 def effective_stop_drain_timeout(runner: object) -> float:
     """Drain budget for the stop in progress on ``runner``.
 
@@ -195,7 +201,7 @@ def effective_stop_drain_timeout(runner: object) -> float:
     getattr-guarded on purpose: shutdown-path tests drive ``_stop_impl``
     from bare doubles that are not ``GatewayRunner`` instances.
     """
-    if getattr(runner, "_restart_force", False):
+    if restart_forced(runner):
         return 0.0
     drain = getattr(runner, "_restart_drain_timeout", DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT)
     if not getattr(runner, "_stop_requested_by_signal", False):

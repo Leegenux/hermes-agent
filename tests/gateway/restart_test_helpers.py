@@ -150,9 +150,6 @@ def make_restart_runner(
     runner._launch_detached_restart_command = GatewayRunner._launch_detached_restart_command.__get__(
         runner, GatewayRunner
     )
-    runner._await_active_work_before_restart = (
-        GatewayRunner._await_active_work_before_restart.__get__(runner, GatewayRunner)
-    )
     runner.request_restart = GatewayRunner.request_restart.__get__(runner, GatewayRunner)
     runner._is_user_authorized = lambda _source: True
     runner.hooks = MagicMock()

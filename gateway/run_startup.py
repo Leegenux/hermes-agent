@@ -334,9 +334,12 @@ class GatewayStartupMixin:
         claimed = await self._claim_pending_obligations()
 
         async def _boot_sends() -> None:
-            await self._send_restart_notification()
+            requester = await self._send_restart_notification()
             if planned_restart_notification_pending:
                 await self._replay_pending_planned_restart_notification()
+            else:
+                with _log_suppressed(logging.WARNING, "Ordinary-start home notification failed"):
+                    await self._send_ordinary_start_notice(skip_targets={requester} if requester else set())
             await self._redeliver_claimed_obligations(claimed)
 
         boot_task = asyncio.create_task(_boot_sends())
@@ -634,6 +637,13 @@ class GatewayStartupMixin:
             jobs = self._send_path_recovery_jobs = {}
         entry = jobs.get(key)
         if entry is not None and not entry["task"].done():
+            if entry["adapter"] is not adapter:
+                previous = getattr(entry["adapter"], "_background_tasks", None)
+                if isinstance(previous, set):
+                    previous.discard(entry["task"])
+                tasks = getattr(adapter, "_background_tasks", None)
+                if isinstance(tasks, set):
+                    self._track_task_in(tasks, entry["task"])
             entry.update(adapter=adapter, reason=reason)
             entry["wake"].set()
             return
@@ -674,6 +684,10 @@ class GatewayStartupMixin:
         task = asyncio.create_task(run(), name=f"send-path-recovery:{key[0]}:{key[1]}")
         entry["task"] = task
         self._retain_background_task(task)
+        # Profile shutdown must cancel in-flight claims even if the gateway keeps running.
+        tasks = getattr(adapter, "_background_tasks", None)
+        if isinstance(tasks, set):
+            self._track_task_in(tasks, task)
         report_failure = self._late_failure_callback(f"send-path recovery worker failed for {key[0]}:{key[1]}")
 
         def retire(finished):

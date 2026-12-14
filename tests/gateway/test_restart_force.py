@@ -128,7 +128,9 @@ async def test_force_escalates_existing_after_turn_wait_without_second_restart_t
 @pytest.mark.parametrize("force", [False, True])
 async def test_stop_uses_zero_chat_and_cron_budgets_only_for_force(force, monkeypatch):
     runner, _ = make_restart_runner()
-    runner._restart_force = force
+    runner._restart_force_event = asyncio.Event()
+    if force:
+        runner._restart_force_event.set()
     runner._restart_drain_timeout = 42
     runner._cron_drain_timeout = 60
     runner._active_cron_job_count = lambda: 1
@@ -153,7 +155,8 @@ async def test_force_escalation_breaks_an_active_stop_drain():
     drain = asyncio.create_task(runner._drain_active_agents(1800, 1800))
     try:
         await asyncio.wait_for(waiting.wait(), timeout=2)
-        runner._restart_force = True
+        runner._restart_force_event = asyncio.Event()
+        runner._restart_force_event.set()
         _, timed_out = await asyncio.wait_for(drain, timeout=2)
         assert timed_out
     finally:
@@ -165,7 +168,8 @@ async def test_force_escalation_breaks_an_active_stop_drain():
 @pytest.mark.asyncio
 async def test_force_stop_keeps_resume_marks_interrupts_and_cleanup_in_order(monkeypatch):
     runner, _ = make_restart_runner()
-    runner._restart_force = True
+    runner._restart_force_event = asyncio.Event()
+    runner._restart_force_event.set()
     runner._restart_requested = True
     runner._restart_drain_timeout = 1800
     runner._cron_drain_timeout = 1800

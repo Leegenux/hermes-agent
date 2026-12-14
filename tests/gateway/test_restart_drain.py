@@ -992,7 +992,8 @@ async def test_request_restart_still_waits_for_worker_without_its_own_scope(monk
         assert cron_units[0]["external"] is True and cron_units[0]["restart_safe"] is False
         # Still awaited: the wait does not return while this run is in flight.
         with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(runner._await_active_work_before_restart(), timeout=0.5)
+            from gateway.restart_when_idle import await_idle
+            await asyncio.wait_for(await_idle(runner), timeout=0.5)
     finally:
         sched.release_running_job("degraded-job")
 
