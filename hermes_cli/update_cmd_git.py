@@ -436,6 +436,12 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: 
     from hermes_cli.update_cmd import _UPDATE_CRITICAL_FILES
     if broken := _commit.target_syntax_error(git_cmd, cwd, target, _UPDATE_CRITICAL_FILES):
         raise UpstreamTargetBroken(target, *broken)
+    from hermes_cli import update_local_patches
+    try:
+        update_local_patches.check_target(cwd, target)
+    except RuntimeError as exc:
+        print(f"  Skipping upstream sync at {target[:10]}: {exc}")
+        return False
     refused = _commit.arm_commit_point(git_cmd, cwd, _commit.debt_sha_for_move(pre, target), pre=pre,
                                        target=target, stash=None)
     try:
