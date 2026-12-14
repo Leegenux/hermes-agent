@@ -703,6 +703,15 @@ def _resolve_toolsets(params, config, source, safe_mode, coding_posture=False, b
     if explicit is not None:
         from toolsets import TOOLSETS, resolve_toolset
         requested = {t for name in explicit for t in resolve_toolset(name)}
+        # A bare MCP alias merges with its namesake built-in. Preserve the server-only
+        # spelling when the pick did not also request the built-in tools.
+        for name in explicit:
+            if name.startswith('mcp-') and name not in configured:
+                bare = name[4:]
+                if (bare in enabled_servers and bare in enabled and bare in TOOLSETS
+                        and not set(resolve_toolset(bare, include_registry=False)) <= requested):
+                    enabled.remove(bare)
+                    enabled.add(name)
         dropped = _unnamed_extension_toolsets(explicit, requested, config) & enabled
         enabled -= dropped
         # ``hermes-api-server`` expands into built-in names; keep one an MCP server or plugin shares (``web``) when

@@ -32,6 +32,23 @@ def test_same_tree_messaging_follows_the_selected_tools(tmp_path):
     assert 'agent_messaging' not in _toolsets(tmp_path, config, ['session_search'])
 
 
+def test_picking_only_a_same_named_mcp_server_excludes_builtin_messaging(tmp_path):
+    from gateway.session_policy_refresh import refreshed_policy
+    from toolsets import resolve_toolset
+
+    cfg = {'mcp_servers': {'agent_messaging': {'command': str(tmp_path / 'offline')}}}
+    selected = _toolsets(tmp_path, cfg, ['mcp-agent_messaging'])
+    assert selected == {'mcp-agent_messaging'}
+    tools = {tool for name in selected for tool in resolve_toolset(name)}
+    assert tools.isdisjoint({'agent_message', 'list_agents'})
+    assert 'agent_messaging' in _toolsets(tmp_path, cfg, ['agent_messaging', 'mcp-agent_messaging'])
+    policy = build_policy({'source': 'cli', 'cwd': str(tmp_path), 'toolsets': ['mcp-agent_messaging']}, cfg)
+    removed, _, _ = refreshed_policy(policy, {'mcp_servers': {}}, {}, mcp_only=True)
+    assert not {'agent_messaging', 'mcp-agent_messaging'}.intersection(removed.toolsets)
+    restored, _, _ = refreshed_policy(removed, cfg, {}, mcp_only=True)
+    assert set(restored.toolsets) == selected
+
+
 @pytest.mark.parametrize('server', ['srv', 'mcp-srv'])
 def test_a_named_mcp_server_stays_and_the_others_do_not(tmp_path, extensions, server):
     toolsets = _toolsets(tmp_path, extensions, ['session_search', server])
