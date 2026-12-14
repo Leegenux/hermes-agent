@@ -5,6 +5,7 @@ resolution; only child construction/run are stubbed where a test reads what they
 """
 
 import json
+import os
 import types
 
 import hermes_yaml as yaml
@@ -67,7 +68,11 @@ def _home(tmp_path, monkeypatch, delegation: dict, plugins=("probe-options",), d
     # Bundled plugins: only the delegation category (the default strategy is a bundled plugin).
     bundled = tmp_path / "bundled"
     bundled.mkdir()
-    (bundled / "delegation").symlink_to(REPO_PLUGINS / "delegation", target_is_directory=True)
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(REPO_PLUGINS / "delegation"), str(bundled / "delegation"))
+    else:
+        (bundled / "delegation").symlink_to(REPO_PLUGINS / "delegation", target_is_directory=True)
     monkeypatch.setenv("HOME", str(tmp_path / "os-home"))
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(plugins_mod, "get_bundled_plugins_dir", lambda: bundled)
