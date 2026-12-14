@@ -1,9 +1,7 @@
 """A resumable record's stored pins are discovered fresh: the sweep's memo of a running child's pins must not
 decide what boot recovery or a dead-owner reclaim persists for good (a tree added within the memo's TTL)."""
 
-import json
 import os
-import sqlite3
 import time
 
 import pytest
@@ -22,10 +20,9 @@ def test_pins_persisted_for_a_dead_owner_include_a_tree_added_after_the_sweep_me
     SessionDB(db_path=db).close()
     record = {"session_id": "s", "cwd": str(repo), "start_cwd": str(repo), "owners": ["p"],
               "worktrees_at_start": [os.path.realpath(repo)], "owner_pid": _DEAD_PID, "owner_started_at": 1.0}
-    conn = sqlite3.connect(db)  # health: allow HX015 -- test seeds a temp-home store
-    with conn:
-        r._upsert(conn, "sa-dead", record, state="running", pinned=True, expires_at=time.time() + 3600)
-    conn.close()
+    from persistence_assembly import open_persistence, profile_scope
+    with open_persistence(profile_scope(home=db.parent)) as store:
+        r._upsert(store.coordination, "sa-dead", record, state="running", pinned=True, expires_at=time.time() + 3600, expected=None)
     r._live_pins(record)  # a sweep in this process asked a moment ago
     late = tmp_path / "late"
     _git("worktree", "add", "-q", str(late), "-b", "late", cwd=repo)  # the child adds a tree, cwd unchanged, dies

@@ -1,6 +1,8 @@
 """Turn finalization and native explicit-stop admissions, without model/network calls."""
 from __future__ import annotations
 
+from persistence_assembly import store_location
+from agent.agent_init_session import stand_in_interface
 import asyncio
 import threading
 from types import SimpleNamespace
@@ -28,10 +30,10 @@ def test_real_finalize_turn_preserves_ordinary_tree_but_not_explicit_stop(tmp_pa
     clear_interrupt = root.clear_interrupt
     _stub_agent_for_finalize(root)
     root.clear_interrupt = clear_interrupt  # exercise native flag clearing, not the fixture's mock
-    db = SessionDB(tmp_path / "finalizer.db")
+    db = SessionDB(tmp_path / "state.db")
     root.session_id = "root-real-finalizer"
     root._session_db = db
-    root._delegate_profile_key = str(db.db_path)
+    root._delegate_profile_key = str(store_location(stand_in_interface(db).scope))
     root._delegate_root_session_id = None
     root._delegate_parent_ref = None
     root._subagent_id = None
@@ -45,7 +47,7 @@ def test_real_finalize_turn_preserves_ordinary_tree_but_not_explicit_stop(tmp_pa
         root.interrupt("next message", hard_cancel=hard)
         reason = interrupted_during_api_call_reason(root)
         if explicit:
-            assert note_user_stop(str(db.db_path), root.session_id, root_agent=root)
+            assert note_user_stop(str(store_location(stand_in_interface(db).scope)), root.session_id, root_agent=root)
         result = finalize_turn(
             root, final_response="", api_call_count=1, interrupted=True, failed=False,
             messages=[{"role": "user", "content": "task"}], conversation_history=[],
@@ -56,8 +58,8 @@ def test_real_finalize_turn_preserves_ordinary_tree_but_not_explicit_stop(tmp_pa
         assert result["interrupted"] is True
         assert not result.get("cleanup_errors"), result
         finish_collaboration_run(root, result)
-        assert tree(str(db.db_path), root.session_id)["state"] == ("stopped" if explicit else "active")
-        assert get_message(str(db.db_path), "msg-full-finalizer")["state"] == ("rejected" if explicit else "accepted")
+        assert tree(str(store_location(stand_in_interface(db).scope)), root.session_id)["state"] == ("stopped" if explicit else "active")
+        assert get_message(str(store_location(stand_in_interface(db).scope)), "msg-full-finalizer")["state"] == ("rejected" if explicit else "accepted")
         assert target._interrupt_requested is explicit
         if not explicit:
             assert send_to(root, sender, "sa-finalizer-target", "msg-after-finalizer")["state"] == "accepted"
@@ -78,8 +80,8 @@ async def test_gateway_process_stop_stops_real_idle_tree_and_queued_wake(tmp_pat
         connection = SimpleNamespace(authority=authority, actor=actor)
         result = await stop_processes(connection, ref, {"session_id": ref.session_id})
         assert result == {"killed": 0, "delegations": 0}
-        assert tree(str(db.db_path), ref.session_id)["state"] == "stopped"
-        assert get_message(str(db.db_path), "msg-process-stop")["state"] == "rejected"
+        assert tree(str(store_location(stand_in_interface(db).scope)), ref.session_id)["state"] == "stopped"
+        assert get_message(str(store_location(stand_in_interface(db).scope)), "msg-process-stop")["state"] == "rejected"
         assert child._interrupt_requested
         assert _root_wake_rows(authority, ref)[0]["status"] == "terminal"
     finally:
@@ -113,12 +115,12 @@ async def test_real_stop_and_turn_cancel_interleave_without_losing_stop(tmp_path
         assert (await asyncio.to_thread(_send, child, "msg-racing-stop"))["state"] == "accepted"
         stop = asyncio.create_task(runner._hm_stop_owner_turn(route))
         await async_wait_until(admitted.is_set, timeout=10, what="explicit stop entered its real worker")
-        assert tree(str(db.db_path), ref.session_id)["state"] == ("stopped" if durable_first else "active")
+        assert tree(str(store_location(stand_in_interface(db).scope)), ref.session_id)["state"] == ("stopped" if durable_first else "active")
         await authority.interrupt(actor, ref, authority._handle(ref).execution_generation)
         release.set()
         await stop
-        assert tree(str(db.db_path), ref.session_id)["state"] == "stopped"
-        assert get_message(str(db.db_path), "msg-racing-stop")["state"] == "rejected"
+        assert tree(str(store_location(stand_in_interface(db).scope)), ref.session_id)["state"] == "stopped"
+        assert get_message(str(store_location(stand_in_interface(db).scope)), "msg-racing-stop")["state"] == "rejected"
         assert _root_wake_rows(authority, ref)[0]["status"] == "terminal"
         assert child._interrupt_requested
         late = await asyncio.to_thread(_send, child, "msg-too-late")
@@ -148,7 +150,7 @@ async def test_viewer_close_cancels_queued_root_wake(tmp_path, monkeypatch):
         assert (await asyncio.to_thread(_send, child, "msg-viewer-close"))["state"] == "accepted"
         assert _root_wake_rows(authority, ref)[0]["status"] == "queued"
         await session_viewer_close.close_viewer_session(authority, ref.session_id, "cli_close")
-        assert tree(str(db.db_path), ref.session_id)["state"] == "stopped"
+        assert tree(str(store_location(stand_in_interface(db).scope)), ref.session_id)["state"] == "stopped"
         assert child._interrupt_requested
         assert len(observed) == 1
         assert _root_wake_rows(authority, ref)[0]["status"] == "terminal"
@@ -191,6 +193,6 @@ async def test_old_close_cannot_overwrite_new_close_while_cancelling_wakes(tmp_p
         await closes.close_viewer_session(authority, ref.session_id, "cli_close")
         assert replaced.is_set()
         assert authority.pending_closes[ref.session_id] is newer
-        assert db.get_meta(closes.CLOSE_PREFIX + ref.session_id) == newer.record
+        assert authority.persistence.runtime.viewer_close(ref.session_id) == newer.record
     finally:
         db.close()

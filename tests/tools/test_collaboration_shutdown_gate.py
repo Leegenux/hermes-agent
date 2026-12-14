@@ -13,6 +13,9 @@ fixtures, exactly like the stage-3/4 acceptance file.
 
 from __future__ import annotations
 
+from tools.delegate_tool_collab import db_path_for
+from persistence_assembly import store_location
+from agent.agent_init_session import stand_in_interface
 import json
 import sqlite3
 import threading
@@ -62,7 +65,7 @@ def _native_root(session_id: str, db: SessionDB):
     root = AIAgent.__new__(AIAgent)
     root.session_id = session_id
     root._session_db = db
-    root._delegate_profile_key = str(db.db_path)
+    root._delegate_profile_key = str(store_location(stand_in_interface(db).scope))
     root._subagent_id = None
     root._delegate_parent_ref = None
     root._delegate_root_session_id = None
@@ -91,7 +94,7 @@ def _live_child(root, sid: str):
     agent = SimpleNamespace(
         session_id=f"{sid}-sess", _subagent_id=sid,
         _delegate_root_session_id=root.session_id,
-        _delegate_profile_key=str(root._session_db.db_path),
+        _delegate_profile_key=str(db_path_for(root, fallback=False)),
         status="running", _interrupt_requested=False,
         _delegate_inbox=[], _delegate_inbox_lock=threading.Lock(),
     )
@@ -105,7 +108,7 @@ def _live_child(root, sid: str):
 
 
 def _db_path(root) -> str:
-    return str(root._session_db.db_path)
+    return str(db_path_for(root, fallback=False))
 
 
 def _interrupt_reason(agent) -> str:
@@ -142,15 +145,15 @@ def test_ordinary_turn_interrupt_preserves_tree_and_queued_message(tmp_path, har
     assert _send(root, sender, "sa-ordinary-b", "msg-ordinary")["state"] == "accepted"
     root.interrupt("next message", hard_cancel=hard)
     _finish_after_finalizer(root, _interrupt_reason(root))
-    assert tree(str(db.db_path), root.session_id)["state"] == "active"
-    assert get_message(str(db.db_path), "msg-ordinary")["state"] == "accepted"
+    assert tree(str(store_location(stand_in_interface(db).scope)), root.session_id)["state"] == "active"
+    assert get_message(str(store_location(stand_in_interface(db).scope)), "msg-ordinary")["state"] == "accepted"
     assert not target._interrupt_requested
     assert target._delegate_inbox
     assert _send(root, sender, "sa-ordinary-b", "msg-next-turn")["state"] == "accepted"
     root.interrupt("another message", hard_cancel=hard)
     _finish_after_finalizer(root, _interrupt_reason(root))
-    assert tree(str(db.db_path), root.session_id)["state"] == "active"
-    assert get_message(str(db.db_path), "msg-next-turn")["state"] == "accepted"
+    assert tree(str(store_location(stand_in_interface(db).scope)), root.session_id)["state"] == "active"
+    assert get_message(str(store_location(stand_in_interface(db).scope)), "msg-next-turn")["state"] == "accepted"
     db.close()
 
 
@@ -165,13 +168,13 @@ def test_explicit_stop_survives_ordinary_interrupt_in_either_order(tmp_path, sto
     target = _live_child(root, "sa-order-b")
     assert _send(root, sender, "sa-order-b", "msg-order")["state"] == "accepted"
     if stop_first:
-        assert note_user_stop(str(db.db_path), root.session_id, root_agent=root)
+        assert note_user_stop(str(store_location(stand_in_interface(db).scope)), root.session_id, root_agent=root)
     root.interrupt("next message")
     if not stop_first:
-        assert note_user_stop(str(db.db_path), root.session_id, root_agent=root)
+        assert note_user_stop(str(store_location(stand_in_interface(db).scope)), root.session_id, root_agent=root)
     _finish_after_finalizer(root, _interrupt_reason(root))
-    assert tree(str(db.db_path), root.session_id)["state"] == "stopped"
-    assert get_message(str(db.db_path), "msg-order")["state"] == "rejected"
+    assert tree(str(store_location(stand_in_interface(db).scope)), root.session_id)["state"] == "stopped"
+    assert get_message(str(store_location(stand_in_interface(db).scope)), "msg-order")["state"] == "rejected"
     assert target._interrupt_requested
     db.close()
 
@@ -237,7 +240,7 @@ def test_an_explicit_stop_is_not_masked_by_a_concurrent_shutdown_in_either_order
     from tools.delegate_tool_collab import tree
 
     for order in ("user-first", "shutdown-first"):
-        root = _native_root(f"root-order-{order}", SessionDB(db_path=tmp_path / f"{order}.db"))
+        root = _native_root(f"root-order-{order}", SessionDB(db_path=tmp_path / order / "state.db"))
         sender = _live_child(root, f"sa-{order}")
         _live_child(root, f"sa-{order}-b")
         assert _send(root, sender, f"sa-{order}-b", f"msg-{order}")["state"] == "accepted"
@@ -374,8 +377,8 @@ def test_system_cancellation_keeps_the_tree_and_queued_work(tmp_path, tool_reaso
             root.clear_interrupt()
         finish_collaboration_run(root, result)
 
-        assert tree(str(db.db_path), root.session_id)["state"] == "active"
-        row = get_message(str(db.db_path), "msg-system")
+        assert tree(str(store_location(stand_in_interface(db).scope)), root.session_id)["state"] == "active"
+        row = get_message(str(store_location(stand_in_interface(db).scope)), "msg-system")
         assert row["state"] == "accepted" and row["reason"] is None, row
         assert target._interrupt_requested is False
         assert target._delegate_inbox
@@ -400,8 +403,8 @@ def test_a_fork_sharing_the_root_sid_cannot_stop_the_tree(tmp_path, origin):
         assert request_hard_interrupt(fork, "Stop the fork only")
         _finish_after_finalizer(fork, _interrupt_reason(fork))
 
-        assert tree(str(db.db_path), fork.session_id)["state"] == "active"
-        assert get_message(str(db.db_path), "msg-fork")["state"] == "accepted"
+        assert tree(str(store_location(stand_in_interface(db).scope)), fork.session_id)["state"] == "active"
+        assert get_message(str(store_location(stand_in_interface(db).scope)), "msg-fork")["state"] == "accepted"
         assert target._interrupt_requested is False
     finally:
         db.close()

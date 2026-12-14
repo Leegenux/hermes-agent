@@ -5,6 +5,7 @@ follow-up message is its next turn, dispatched as a new background unit through 
 Only the model is scripted: registry, child build, SessionDB, dispatch and completion delivery are the real ones.
 """
 
+from agent.agent_init_session import stand_in_interface
 import json
 import threading
 import weakref
@@ -70,6 +71,7 @@ def _parent(session_id="parent-sess", db=None):
     parent.enabled_toolsets, parent.disabled_toolsets = ["terminal", "file", "web"], []
     parent._session_db = db if db is not None else SessionDB()
     parent._session_db.create_session(session_id, "cli")
+    parent.persistence = stand_in_interface(parent._session_db)
     parent._active_children, parent._active_children_lock = [], threading.Lock()
     parent._print_fn = parent.tool_progress_callback = parent.thinking_callback = None
     return parent
@@ -415,14 +417,14 @@ def test_timeout_continue_waits_for_worker_close_and_resource_cleanup(monkeypatc
             cleanup_done.set()
 
     # Force the existing inactivity-timeout path only after the worker reaches its barrier.
-    def timeout_first(run, settled, future, timeout):
+    def timeout_first(run, settled, timeout):
         if len(model.builds) == 1:
             assert worker_started.wait(10)
             raise TimeoutError()
         assert settled.wait(30)
 
     monkeypatch.setattr("tools.delegate_tool_child_run._ChildRun.wait_liveness_aware", timeout_first)
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 1)
+    monkeypatch.setattr("tools.delegate_tool_child_run._get_child_timeout", lambda: 1)
     monkeypatch.setattr("tools.code_kernel.shutdown_kernels_for_delegated_child", shutdown_kernels)
 
     def follow_up(sid):

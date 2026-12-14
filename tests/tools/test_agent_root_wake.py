@@ -7,6 +7,9 @@ boundaries are production code. No real model/API/network call.
 
 from __future__ import annotations
 
+from tools.delegate_tool_collab import db_path_for
+from persistence_assembly import store_location
+from agent.agent_init_session import stand_in_interface
 import asyncio
 import json
 import threading
@@ -59,7 +62,6 @@ async def _gateway(tmp_path, monkeypatch, *, schedule: bool = False):
     from gateway.session_authority import SessionAuthority, initialize_session_authority
     from gateway.session_contract import SessionActor
     from gateway.session_local import create_local_session
-    from hermes_state import AsyncSessionDB
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     from hermes_constants import get_hermes_home
@@ -68,11 +70,9 @@ async def _gateway(tmp_path, monkeypatch, *, schedule: bool = False):
         monkeypatch.setattr(SessionAuthority, "_schedule", lambda self, ref: None)
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
     db = SessionDB(tmp_path / "state.db")
-    assert Path(db.db_path).resolve() == (tmp_path / "state.db").resolve()
-    runner.session_store._db = db
-    runner._session_db = AsyncSessionDB(db)
+    assert Path(store_location(stand_in_interface(db).scope)).resolve() == (tmp_path / "state.db").resolve()
     authority = await initialize_session_authority(
-        runner, profile_id="default", instance_id="rootwake", db=db)
+        runner, profile_id="default", instance_id="rootwake", persistence=stand_in_interface(db))
     actor = SessionActor(
         "test-owner", "default",
         frozenset({"session:create", "session:submit", "session:read", "session:control"}),
@@ -86,7 +86,7 @@ def _root(ref, db, *, status="idle"):
     root = MagicMock()
     root.session_id = ref.session_id
     root._session_db = db
-    root._delegate_profile_key = str(db.db_path)
+    root._delegate_profile_key = str(store_location(stand_in_interface(db).scope))
     root._delegate_root_session_id = None
     root._subagent_id = None
     root._delegate_parent_ref = None
@@ -103,7 +103,7 @@ def _child(root, sid="sa-wake-a", *, profile_key=None):
     child = SimpleNamespace(
         session_id=f"{sid}-sess", _subagent_id=sid,
         _delegate_root_session_id=root.session_id,
-        _delegate_profile_key=profile_key or str(root._session_db.db_path),
+        _delegate_profile_key=profile_key or str(db_path_for(root, fallback=False)),
         status="running", _interrupt_requested=False,
         _delegate_inbox=[], _delegate_inbox_lock=threading.Lock(),
     )
@@ -132,8 +132,9 @@ def _send_thread(child, mid, text="hello root"):
 
 
 def _root_wake_rows(authority, ref):
-    from hermes_state_runtime import list_session_admissions
-    rows = list_session_admissions(authority.db, session_id=ref.session_id, pending_only=False)
+    from gateway.session_authority import admission_row
+    rows = [admission_row(row) for row in authority.persistence.admissions.list(
+        session_id=ref.session_id, pending_only=False)]
     return [r for r in rows if str(r.get("request_id") or "").startswith('["agent-collab"')]
 
 
@@ -167,7 +168,7 @@ async def test_idle_root_is_woken_on_its_own_route_and_its_output_is_stored(tmp_
         assert admissions[0]["status"] == "queued", admissions[0]
 
         answer = _run_root_turn(db, root, body)
-        row = get_message(str(db.db_path), "msg-idle-wake-1")
+        row = get_message(str(store_location(stand_in_interface(db).scope)), "msg-idle-wake-1")
         assert row["state"] == "processed" and row["outcome"] == "completed", row
         transcript = [m for m in db.get_messages(ref.session_id) if m.get("content")]
         assert any("msg-idle-wake-1" in str(m["content"]) for m in transcript)
@@ -193,7 +194,7 @@ async def test_a_retried_idle_wake_replays_the_native_admission(tmp_path, monkey
         # the native ledger must hand back the same committed admission, not a new turn.
         again = await asyncio.to_thread(
             request_root_wake,
-            root_session_id=ref.session_id, profile_key=str(db.db_path),
+            root_session_id=ref.session_id, profile_key=str(store_location(stand_in_interface(db).scope)),
             text=wake_header("msg-wake-retry", "sa-wake-a", "sa-wake-a", "replay me"),
             message_id="msg-wake-retry", tree_id=ref.session_id)
         assert again["ok"] is True, again
@@ -220,7 +221,7 @@ async def test_busy_root_step_boundary_then_idle_wake_closes_the_completion(tmp_
         db.append_message(ref.session_id, "user", messages[-1]["content"])
         from tools.delegate_tool_messages import finish_collaboration_run
         finish_collaboration_run(root, {"completed": True})
-        assert get_message(str(db.db_path), "msg-busy-1")["state"] == "processed"
+        assert get_message(str(store_location(stand_in_interface(db).scope)), "msg-busy-1")["state"] == "processed"
 
         root.status, root._current_turn_id = "idle", None
         idle = await asyncio.to_thread(_send, child, "msg-busy-2", "root is idle now")
@@ -229,7 +230,7 @@ async def test_busy_root_step_boundary_then_idle_wake_closes_the_completion(tmp_
         admissions = _root_wake_rows(authority, ref)
         assert len(admissions) == 1, admissions
         _run_root_turn(db, root, str(admissions[0]["payload"]["text"]))
-        assert get_message(str(db.db_path), "msg-busy-2")["state"] == "processed"
+        assert get_message(str(store_location(stand_in_interface(db).scope)), "msg-busy-2")["state"] == "processed"
     finally:
         db.close()
 
@@ -247,7 +248,7 @@ async def test_cross_profile_and_wrong_route_wake_are_denied(tmp_path, monkeypat
     try:
         out = _send(child, "msg-cross-profile", "should not cross")
         assert out["state"] == "rejected" and out["reason"] == "unauthorized", out
-        assert get_message(str(db.db_path), "msg-cross-profile") is None
+        assert get_message(str(store_location(stand_in_interface(db).scope)), "msg-cross-profile") is None
         assert _root_wake_rows(authority, ref) == []
 
         denied = await asyncio.to_thread(
@@ -260,7 +261,7 @@ async def test_cross_profile_and_wrong_route_wake_are_denied(tmp_path, monkeypat
 
         unknown = await asyncio.to_thread(
             request_root_wake,
-            root_session_id="not-this-route", profile_key=str(db.db_path),
+            root_session_id="not-this-route", profile_key=str(store_location(stand_in_interface(db).scope)),
             text="[agent message wrong2]\nFrom agent x (x):\nhi",
             message_id="wrong2", tree_id=ref.session_id)
         assert unknown["ok"] is False and unknown["reason"] in {"target_idle", "unknown_target"}, unknown
@@ -284,8 +285,8 @@ async def test_authority_turn_interrupt_and_messaging_stop_have_distinct_tree_sc
             await runner._hm_stop_owner_turn(route)
         else:
             await authority.interrupt(actor, ref, authority._handle(ref).execution_generation)
-        row = get_message(str(db.db_path), "msg-admission")
-        assert tree(str(db.db_path), ref.session_id)["state"] == ("stopped" if explicit else "active")
+        row = get_message(str(store_location(stand_in_interface(db).scope)), "msg-admission")
+        assert tree(str(store_location(stand_in_interface(db).scope)), ref.session_id)["state"] == ("stopped" if explicit else "active")
         assert row["state"] == ("rejected" if explicit else "accepted")
         assert _root_wake_rows(authority, ref)[0]["status"] == ("terminal" if explicit else "queued")
     finally:
@@ -305,8 +306,8 @@ async def test_idle_stop_cancels_the_queued_wake_and_cannot_resurrect(tmp_path, 
         assert len(_root_wake_rows(authority, ref)) == 1
 
         assert await authority.record_collab_stop(ref.session_id) is True
-        assert tree(str(db.db_path), ref.session_id)["state"] == "stopped"
-        row = get_message(str(db.db_path), "msg-stop-wake-1")
+        assert tree(str(store_location(stand_in_interface(db).scope)), ref.session_id)["state"] == "stopped"
+        row = get_message(str(store_location(stand_in_interface(db).scope)), "msg-stop-wake-1")
         assert row["state"] == "rejected" and row["reason"] == "tree_stopped", row
         admissions = _root_wake_rows(authority, ref)
         assert len(admissions) == 1 and admissions[0]["status"] == "terminal", admissions
@@ -324,7 +325,7 @@ async def test_native_stop_is_durable_before_the_turn_exits(tmp_path, monkeypatc
     from tools.delegate_tool_collab import ensure_tree, tree
 
     runner, authority, ref, actor, db = await _gateway(tmp_path, monkeypatch, schedule=True)
-    ensure_tree(str(db.db_path), ref.session_id, str(db.db_path), activate=True)
+    ensure_tree(str(store_location(stand_in_interface(db).scope)), ref.session_id, str(store_location(stand_in_interface(db).scope)), activate=True)
     started, release = asyncio.Event(), asyncio.Event()
 
     async def handle(_event):
@@ -342,7 +343,7 @@ async def test_native_stop_is_durable_before_the_turn_exits(tmp_path, monkeypatc
         await authority.interrupt(actor, ref, generation)
         # The turn has not returned; the stop is already durable.
         assert release.is_set() is False
-        assert tree(str(db.db_path), ref.session_id)["state"] == "stopped"
+        assert tree(str(store_location(stand_in_interface(db).scope)), ref.session_id)["state"] == "stopped"
         release.set()
         await async_wait_until(lambda: authority._handle(ref).execution_state == "idle",
                                timeout=10, what="the stopped turn settled")
@@ -359,24 +360,24 @@ async def test_stop_between_dispatch_and_registration_never_starts_a_run(tmp_pat
     _runner, _authority, ref, _actor, db = await _gateway(tmp_path, monkeypatch)
     root = _root(ref, db, status="idle")
     try:
-        ensure_tree(str(db.db_path), ref.session_id, str(db.db_path), activate=True)
+        ensure_tree(str(store_location(stand_in_interface(db).scope)), ref.session_id, str(store_location(stand_in_interface(db).scope)), activate=True)
         row, why = begin_dispatch_message(
-            str(db.db_path), ref.session_id, "msg-race-1",
+            str(store_location(stand_in_interface(db).scope)), ref.session_id, "msg-race-1",
             sender_id="sa-wake-a", sender_session_id="sa-wake-a-sess", recipient_id="sa-wake-b",
             recipient_session_id="sa-wake-b-sess", target_input="sa-wake-b",
             fingerprint="fp", round_no=1)
         assert row is not None and why is None, why
-        stop_tree(str(db.db_path), ref.session_id, "root_stopped")
+        stop_tree(str(store_location(stand_in_interface(db).scope)), ref.session_id, "root_stopped")
 
         child = SimpleNamespace(
             _delegate_message_meta={"message_id": "msg-race-1", "round": 1},
             _delegate_root_session_id=ref.session_id, session_id="sa-wake-b-sess",
-            _delegate_profile_key=str(db.db_path))
+            _delegate_profile_key=str(store_location(stand_in_interface(db).scope)))
         registered = []
         assert register_continuation_or_refuse(child, root, lambda: registered.append(True)) is False
         assert registered == []
         assert child._delegate_collab_refused == "tree_stopped"
-        assert get_message(str(db.db_path), "msg-race-1")["state"] == "rejected"
+        assert get_message(str(store_location(stand_in_interface(db).scope)), "msg-race-1")["state"] == "rejected"
 
         # The production registration entry point refuses before any live member exists.
         from tools.delegate_tool_child_run import _register_child
@@ -390,9 +391,9 @@ async def test_stop_between_dispatch_and_registration_never_starts_a_run(tmp_pat
 
         # The other order: registration holds the tree lock first, then the stop interrupts the
         # registered member (the production stop fan-out).
-        ensure_tree(str(db.db_path), ref.session_id, str(db.db_path), activate=True)
+        ensure_tree(str(store_location(stand_in_interface(db).scope)), ref.session_id, str(store_location(stand_in_interface(db).scope)), activate=True)
         row2, why2 = begin_dispatch_message(
-            str(db.db_path), ref.session_id, "msg-race-2",
+            str(store_location(stand_in_interface(db).scope)), ref.session_id, "msg-race-2",
             sender_id="sa-wake-a", sender_session_id="sa-wake-a-sess", recipient_id="sa-wake-c",
             recipient_session_id="sa-wake-c-sess", target_input="sa-wake-c",
             fingerprint="fp2", round_no=2)
@@ -400,14 +401,14 @@ async def test_stop_between_dispatch_and_registration_never_starts_a_run(tmp_pat
         child2 = SimpleNamespace(
             _delegate_message_meta={"message_id": "msg-race-2", "round": 2},
             _delegate_root_session_id=ref.session_id, session_id="sa-wake-c-sess",
-            _delegate_profile_key=str(db.db_path))
+            _delegate_profile_key=str(store_location(stand_in_interface(db).scope)))
         registered2 = []
         assert register_continuation_or_refuse(child2, root, lambda: registered2.append(True)) is True
         from tools.delegate_tool_messages import note_user_stop
-        assert note_user_stop(str(db.db_path), ref.session_id, "root_stopped") is True
+        assert note_user_stop(str(store_location(stand_in_interface(db).scope)), ref.session_id, "root_stopped") is True
         assert registered2 == [True]
-        assert get_message(str(db.db_path), "msg-race-2")["state"] == "rejected"
-        assert get_message(str(db.db_path), "msg-race-2")["reason"] == "tree_stopped"
+        assert get_message(str(store_location(stand_in_interface(db).scope)), "msg-race-2")["state"] == "rejected"
+        assert get_message(str(store_location(stand_in_interface(db).scope)), "msg-race-2")["reason"] == "tree_stopped"
     finally:
         db.close()
 
@@ -424,15 +425,15 @@ async def test_stop_racing_an_admitted_wake_rejects_and_cancels_it(tmp_path, mon
     real = wake_mod.request_root_wake
 
     def racing(**kwargs):
-        note_user_stop(str(db.db_path), ref.session_id, "root_stopped")
+        note_user_stop(str(store_location(stand_in_interface(db).scope)), ref.session_id, "root_stopped")
         return real(**kwargs)
 
     monkeypatch.setattr(wake_mod, "request_root_wake", racing)
     try:
         out = await asyncio.to_thread(_send, child, "msg-race-wake", "should not run")
         assert out["state"] == "rejected" and out["reason"] == "tree_stopped", out
-        assert tree(str(db.db_path), ref.session_id)["state"] == "stopped"
-        row = get_message(str(db.db_path), "msg-race-wake")
+        assert tree(str(store_location(stand_in_interface(db).scope)), ref.session_id)["state"] == "stopped"
+        row = get_message(str(store_location(stand_in_interface(db).scope)), "msg-race-wake")
         assert row["state"] == "rejected" and row["reason"] == "tree_stopped", row
         admissions = _root_wake_rows(authority, ref)
         assert all(a["status"] == "terminal" for a in admissions), admissions
@@ -449,7 +450,7 @@ async def test_idle_root_closure_through_a_finished_sibling(tmp_path, monkeypatc
     _runner, authority, ref, _actor, db = await _gateway(tmp_path, monkeypatch)
     root = H._parent("root-alias", db=db)
     root.session_id = ref.session_id
-    root._delegate_profile_key = str(db.db_path)
+    root._delegate_profile_key = str(store_location(stand_in_interface(db).scope))
     H._EVENTS.clear()
     report_sent = threading.Event()
     evidence = tmp_path / "closure.txt"
@@ -484,7 +485,7 @@ async def test_idle_root_closure_through_a_finished_sibling(tmp_path, monkeypatc
         body = str(admissions[0]["payload"]["text"])
         assert "A read the closure evidence" in body
         _run_root_turn(db, root, body, answer="ROOT RECEIVED A")
-        row = get_message(str(db.db_path), "msg-a-report")
+        row = get_message(str(store_location(stand_in_interface(db).scope)), "msg-a-report")
         assert row["state"] == "processed" and row["outcome"] == "completed", row
         transcript = "\n".join(str(m.get("content")) for m in db.get_messages(ref.session_id))
         assert "A read the closure evidence" in transcript
@@ -502,21 +503,21 @@ async def test_recovery_rejects_a_root_wake_under_a_stopped_tree(tmp_path, monke
 
     _runner, _authority, ref, _actor, db = await _gateway(tmp_path, monkeypatch)
     try:
-        ensure_tree(str(db.db_path), ref.session_id, str(db.db_path), activate=True)
+        ensure_tree(str(store_location(stand_in_interface(db).scope)), ref.session_id, str(store_location(stand_in_interface(db).scope)), activate=True)
         row, why = begin_wake_message(
-            str(db.db_path), ref.session_id, "msg-recover-wake",
+            str(store_location(stand_in_interface(db).scope)), ref.session_id, "msg-recover-wake",
             sender_id="sa-wake-a", sender_session_id="sa-wake-a-sess", recipient_id="lead",
             recipient_session_id=ref.session_id, target_input="lead", fingerprint="fp", round_no=1)
         assert row is not None, why
-        stop_tree(str(db.db_path), ref.session_id, "root_stopped")
+        stop_tree(str(store_location(stand_in_interface(db).scope)), ref.session_id, "root_stopped")
         # Simulate a dead owner: recovery may touch this row.
         import sqlite3
-        with sqlite3.connect(str(db.db_path)) as conn:
+        with sqlite3.connect(str(store_location(stand_in_interface(db).scope))) as conn:
             conn.execute("UPDATE delegate_collab_messages SET owner_pid=999999 WHERE message_id=?",
                          ("msg-recover-wake",))
-        result = recover_tree(str(db.db_path), ref.session_id)
+        result = recover_tree(str(store_location(stand_in_interface(db).scope)), ref.session_id)
         assert result["dispatched"] == 0
-        row = get_message(str(db.db_path), "msg-recover-wake")
+        row = get_message(str(store_location(stand_in_interface(db).scope)), "msg-recover-wake")
         assert row["state"] == "rejected" and row["reason"] == "tree_stopped", row
     finally:
         db.close()
@@ -539,19 +540,19 @@ async def test_idle_stop_closes_the_tree_after_root_compression(tmp_path, monkey
     try:
         tip = f"{ref.session_id}-c1"
         db.create_session(tip, source="cli", parent_session_id=ref.session_id)
-        with sqlite3.connect(str(db.db_path)) as conn:
+        with sqlite3.connect(str(store_location(stand_in_interface(db).scope))) as conn:
             conn.execute("UPDATE sessions SET end_reason='compression' WHERE id=?",
                          (ref.session_id,))
         assert authority.logical_owner(tip) == ref.session_id
 
         # The live root now carries the physical tip; the message path registers the tree there.
-        ensure_tree(str(db.db_path), tip, str(db.db_path), activate=True)
+        ensure_tree(str(store_location(stand_in_interface(db).scope)), tip, str(store_location(stand_in_interface(db).scope)), activate=True)
         root = _root(ref, db, status="idle")
         root.session_id = tip
 
         # run_inbound /stop resolves the route's logical owner, exactly as production does.
         assert await authority.record_collab_stop(ref.session_id) is True
-        assert tree(str(db.db_path), tip)["state"] == "stopped"
+        assert tree(str(store_location(stand_in_interface(db).scope)), tip)["state"] == "stopped"
     finally:
         db.close()
 
@@ -571,7 +572,7 @@ async def test_idle_stop_records_the_tree_before_a_restarted_route_is_mounted(tm
     try:
         sid = "unmounted-root-after-restart"
         db.create_session(sid, source="cli")
-        ensure_tree(str(db.db_path), sid, str(db.db_path), activate=True)
+        ensure_tree(str(store_location(stand_in_interface(db).scope)), sid, str(store_location(stand_in_interface(db).scope)), activate=True)
         assert sid not in authority.sessions
 
         stub = SimpleNamespace(
@@ -579,6 +580,6 @@ async def test_idle_stop_records_the_tree_before_a_restarted_route_is_mounted(tm
             session_authority=authority,
         )
         await GatewayInboundMixin._hm_stop_owner_turn(stub, "telegram:chat-1")
-        assert tree(str(db.db_path), sid)["state"] == "stopped"
+        assert tree(str(store_location(stand_in_interface(db).scope)), sid)["state"] == "stopped"
     finally:
         db.close()

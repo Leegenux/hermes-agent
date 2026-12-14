@@ -8,6 +8,9 @@ These tests are the local prototype's contract; upstream's own tests (test_deleg
 test_delegate_resumable*.py) remain the broader oracle.
 """
 
+from tools.delegate_tool_collab import db_path_for
+from persistence_assembly import store_location
+from agent.agent_init_session import stand_in_interface
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -32,6 +35,7 @@ def _parent(session_id="parent-sess", db=None):
     parent.enabled_toolsets, parent.disabled_toolsets = ["terminal", "file", "web"], []
     parent._session_db = db if db is not None else SessionDB()
     parent._session_db.create_session(session_id, "cli")
+    parent.persistence = stand_in_interface(parent._session_db)
     parent._active_children, parent._active_children_lock = [], threading.Lock()
     parent._print_fn = parent.tool_progress_callback = parent.thinking_callback = None
     return parent
@@ -83,14 +87,15 @@ class _ToolWritingModel:
         def run_conversation(user_message, conversation_history=None, **_):
             self.turns.append({"session_id": child.session_id, "message": user_message,
                                "history": conversation_history})
-            db.create_session(child.session_id, "subagent", parent_session_id=kw.get("parent_session_id"))
-            db.append_message(child.session_id, "user", user_message)
-            db.append_message(child.session_id, "assistant", "I will run the parser",
-                              tool_calls=[{"id": "call_1", "type": "function",
-                                           "function": {"name": "terminal", "arguments": "{}"}}])
-            db.append_message(child.session_id, "tool", TOOL_SENTINEL, tool_name="terminal", tool_call_id="call_1")
+            from tests.fixtures.storage_seed import seed_messages, seed_session
+            seed_session(db, child.session_id, "subagent", parent_session_id=kw.get("parent_session_id"))
             reply = f"done: {user_message}"
-            db.append_message(child.session_id, "assistant", reply)
+            seed_messages(db, child.session_id,
+                          {"role": "user", "content": user_message},
+                          {"role": "assistant", "content": "I will run the parser", "tool_calls": [
+                              {"id": "call_1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]},
+                          {"role": "tool", "content": TOOL_SENTINEL, "tool_name": "terminal", "tool_call_id": "call_1"},
+                          {"role": "assistant", "content": reply})
             return {"final_response": reply, "completed": True, "api_calls": 1}
 
         child.run_conversation.side_effect = run_conversation
@@ -207,7 +212,7 @@ def test_a_cancelled_child_does_not_replay_on_its_own_but_an_explicit_continue_k
         _completion(out["delegation_id"])
 
         import sqlite3
-        conn = sqlite3.connect(parent._session_db.db_path)
+        conn = sqlite3.connect(db_path_for(parent, fallback=False))
         try:
             row = conn.execute("SELECT state, pinned FROM resumable_subagents WHERE subagent_id=?",
                                (sid,)).fetchone()
@@ -282,7 +287,7 @@ def test_gateway_wrapped_session_db_parent_can_continue(tmp_path):
 
     class _GatewayDB:  # the shape gateway/session_execution.py hands an in-process agent
         def __init__(self, db):
-            self._db, self.db_path = db, db.db_path
+            self._db, self.db_path = db, store_location(stand_in_interface(db).scope)
 
         def __getattr__(self, name):
             return getattr(self._db, name)
@@ -292,6 +297,7 @@ def test_gateway_wrapped_session_db_parent_can_continue(tmp_path):
     db = SessionDB(db_path=tmp_path / "state.db")
     db.create_session("parent-sess", "telegram")
     root._session_db = _GatewayDB(db)
+    root.persistence = stand_in_interface(db)
     with patch("run_agent.AIAgent", side_effect=model):
         sid, _ = _spawn(root, "write the parser")
         out = _continue(root, sid, "gateway follow-up")
