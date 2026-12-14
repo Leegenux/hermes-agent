@@ -478,6 +478,8 @@ with zipfile.ZipFile(package, 'w') as archive:
     archive.writestr('app/resources/install-stamp.json', json.dumps({
         'source': 'channel-build', 'channelBuild': request, 'commit': request['commit'], 'tag': None}))
 out = root / 'metadata.json'
+# The fixture has a manifest but no Windows executable to probe.
+(root / 'version-info-x64.json').write_text(json.dumps({'productVersion': request['windowsVersion']}))
 record('windows', 'x64', root, '', request['commit'], out, channel_request=request)
 manifest = ET.fromstring((root / 'manifest.xml').read_bytes())
 desktop = desktop_application(manifest, request)
