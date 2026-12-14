@@ -142,7 +142,9 @@ test('a v1-only user (connection.json, no connections.json) migrates with the to
     remoteProfile: 'coder'
   })
   assert.equal(registry.connections.length, 3)
-  assert.equal(fs.statSync(path.join(root, GATEWAY_CONNECTIONS_FILE)).mode & 0o777, 0o600)
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(path.join(root, GATEWAY_CONNECTIONS_FILE)).mode & 0o777, 0o600)
+  }
   assert.equal(fs.existsSync(path.join(userData, 'connections.json')), false, 'userData is never written')
 })
 
