@@ -8,7 +8,6 @@ flock exactly where a probe holds it and boot through the real reserve.
 """
 import asyncio
 from contextlib import contextmanager
-import fcntl
 from pathlib import Path
 import subprocess
 import sys
@@ -17,6 +16,8 @@ import time
 from types import SimpleNamespace
 
 import pytest
+
+fcntl = pytest.importorskip("fcntl", reason="the reservation collision test holds a real POSIX flock")
 
 from gateway.run_bootstrap import _browse_reconcile_reserve_wait_s, _reserve_waiting_out_browse_reconcile
 from gateway.run_profile_reconcile import GatewayProfileReconcileMixin

@@ -17,6 +17,8 @@ def git_repo(tmp_path):
     repo = tmp_path / "test-repo"
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=repo, capture_output=True, check=False)
+    # Internal status probes ignore system Git config. Checkout and audit must agree on EOLs.
+    subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=repo, check=True)
     subprocess.run(
         ["git", "config", "user.email", "test@test.com"],
         cwd=repo, capture_output=True,
@@ -103,7 +105,8 @@ def test_exit_cleanup_preserves_dirty_worktree(git_repo, tmp_path, monkeypatch, 
         (tmp_path / "gd").mkdir()
         subprocess.run(["git", "init", "--separate-git-dir", str(tmp_path / "gd" / "x.git"), str(git_repo)],
                        capture_output=True, check=True)
-        for args in (["config", "user.email", "test@test.com"], ["config", "user.name", "Test"],
+        for args in (["config", "core.autocrlf", "false"],
+                     ["config", "user.email", "test@test.com"], ["config", "user.name", "Test"],
                      ["remote", "add", "origin", "https://example.com/test-repo.git"]):
             subprocess.run(["git", *args], cwd=git_repo, capture_output=True, check=True)
         (git_repo / "README.md").write_text("# Test Repo\n")
@@ -121,7 +124,13 @@ def test_exit_cleanup_preserves_dirty_worktree(git_repo, tmp_path, monkeypatch, 
         fh.write("node_modules/\n.worktreeinclude\n.worktrees/\n")
     worktree = TestWorktreeLockReaping._mk(cli, git_repo, "session", dirty=real_untracked)
     worktree_ops._copy_worktree_includes(str(git_repo), worktree)
-    assert (worktree / "node_modules").is_symlink()
+    included = worktree / "node_modules"
+    if os.name == "nt" and not included.is_symlink():
+        # On hosts without symlink privilege the real include step copies the directory.
+        assert included.is_dir() and not os.path.samefile(included, git_repo / "node_modules")
+        assert (included / "dep.js").read_text() == "x\n"
+    else:
+        assert included.is_symlink() and included.resolve() == (git_repo / "node_modules").resolve()
     monkeypatch.setattr(cli, "release_lsp_clients", lambda path: None)
     printed = []
     monkeypatch.setattr(cli, "_cprint", printed.append)
@@ -588,9 +597,9 @@ class TestShallowCloneDeepening:
     def _shallow_clone(cls, tmp_path, up):
         clone = tmp_path / "shallow-clone"
         subprocess.run(
-            ["git", "clone", "--depth", "1", f"file://{up}", str(clone)],
+            ["git", "clone", "-c", "core.autocrlf=false", "--depth", "1", up.as_uri(), str(clone)],
             capture_output=True, text=True,
-            check=False,
+            check=True,
         )
         cls._run(["git", "config", "user.email", "test@test.com"], clone)
         cls._run(["git", "config", "user.name", "Test"], clone)

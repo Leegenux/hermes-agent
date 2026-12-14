@@ -724,6 +724,8 @@ def test_transactional_promotion_preserves_a_live_wal_reader(tmp_path):
 
 
 def test_interrupted_snapshot_rolls_back_destination(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
     source = tmp_path / "source.db"
     destination = tmp_path / "destination.db"
     with sqlite3.connect(str(source)) as conn:
@@ -739,7 +741,8 @@ def test_interrupted_snapshot_rolls_back_destination(tmp_path, monkeypatch):
         conn.commit()
 
     ticks = iter((0.0, repair_module._REPAIR_LOCK_TIMEOUT_SECONDS + 1.0))
-    monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
+    # Only the backup deadline should consume these ticks, never pytest's own timers.
+    monkeypatch.setattr(repair_module, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
 
     with pytest.raises(TimeoutError):
         repair_module._copy_database_snapshot(source, destination)

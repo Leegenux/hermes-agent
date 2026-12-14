@@ -13,6 +13,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 import pytest
@@ -147,20 +148,51 @@ def boot(plugin_world, monkeypatch):
     imported from the world are forgotten afterwards, so a later test imports its own."""
     from pm.environments import site_packages, venv_bin_dir
 
+    if os.name == "nt":
+        from hermes_cli import runtime_state
+
+        # Adoption holds real leases until process exit. End this simulated boot before
+        # deleting its private workspace, after unloading the modules that use the leases.
+        lease = runtime_state.lease_generation
+        releases = set()
+
+        def lease_for_boot(environment):
+            release = lease(environment)
+            if not environment.resolve().is_relative_to(plugin_world.root):
+                return release
+            releases.add(release)
+
+            def finish():
+                releases.remove(release)
+                release()
+
+            return finish
+
+        monkeypatch.setattr(runtime_state, "lease_generation", lease_for_boot)
+
     def run_from(environment: Path) -> None:
         monkeypatch.setenv("PATH", os.pathsep.join([str(venv_bin_dir(environment)), os.defpath]))
         monkeypatch.syspath_prepend(str(site_packages(environment)))
 
     yield run_from
     for name, module in list(sys.modules.items()):
-        if str(getattr(module, "__file__", None) or "").startswith(str(plugin_world.root)):
+        file = getattr(module, "__file__", None)
+        if file and Path(file).is_relative_to(plugin_world.root):
             del sys.modules[name]
+    if os.name == "nt":
+        for release in releases:
+            release()
 
 
 @pytest.fixture
-def plugin_world(tmp_path, monkeypatch, isolated_python):
+def plugin_world(tmp_path, monkeypatch, isolated_python, request):
     from pm import client, paths
 
+    if os.name == "nt":
+        # Shorten only the PM workspace. Pytest's normal home still owns the session log handles.
+        workspace = tempfile.TemporaryDirectory(prefix="pw-")
+        request.addfinalizer(workspace.cleanup)
+        tmp_path = Path(workspace.name).resolve()
     world = PluginWorld(tmp_path)
     uv = shutil.which("uv")
     assert uv, "real uv is required for the plugin lifecycle"
