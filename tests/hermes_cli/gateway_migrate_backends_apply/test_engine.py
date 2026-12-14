@@ -80,7 +80,36 @@ def test_a_specific_ip_backend_is_probed_where_it_listens_and_verified_on_ip_and
     assert ("127.0.0.1", 9119) in after_stop  # the loopback companion was verified too
 
 
-def test_never_prints_a_secret_and_carries_credentials_into_a_private_env(home, capsys):
+@pytest.fixture
+def creation_mode(monkeypatch):
+    """Check real POSIX bits, or the mode requested at creation on Windows (not an ACL check)."""
+    if os.name != "nt":
+        return lambda path: stat.S_IMODE(os.stat(path).st_mode)
+
+    modes = {}
+    real_open, real_replace = os.open, os.replace
+
+    def create(path, flags, mode=0o777, **kwargs):
+        fd = real_open(path, flags, mode, **kwargs)
+        if flags & os.O_CREAT and flags & os.O_EXCL:
+            modes[Path(path)] = mode
+        return fd
+
+    def replace(src, dst, **kwargs):
+        real_replace(src, dst, **kwargs)
+        modes[Path(dst)] = modes.pop(Path(src), None)
+
+    monkeypatch.setattr(os, "open", create)
+    monkeypatch.setattr(os, "replace", replace)
+
+    def requested(path):
+        assert Path(path).is_file()
+        return modes[Path(path)]
+
+    return requested
+
+
+def test_never_prints_a_secret_and_carries_credentials_into_a_private_env(home, capsys, creation_mode):
     host = FakeHost(home)
 
     assert engine.cmd_apply(host, _args(dry_run=True)) == engine.EXIT_OK
@@ -93,11 +122,11 @@ def test_never_prints_a_secret_and_carries_credentials_into_a_private_env(home, 
         assert secret not in out.out and secret not in out.err and secret not in manifest
     env = (home / ".env").read_text(encoding="utf-8")
     assert _PASSWORD in env and _SECRET in env
-    assert stat.S_IMODE((home / ".env").stat().st_mode) == 0o600
+    assert creation_mode(home / ".env") == 0o600
     assert "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD" in out.out  # the NAME is reported
 
 
-def test_manifest_exists_before_the_first_change(home):
+def test_manifest_exists_before_the_first_change(home, creation_mode):
     host = FakeHost(home)
 
     assert engine.cmd_apply(host, _args()) == engine.EXIT_OK
@@ -106,7 +135,7 @@ def test_manifest_exists_before_the_first_change(home):
     manifest = json.loads(engine.manifest_path(home).read_text(encoding="utf-8"))
     for key in ("config", "env"):
         backup = manifest["backups"][key]
-        assert stat.S_IMODE(os.stat(backup).st_mode) == 0o600
+        assert creation_mode(backup) == 0o600
     assert manifest["old_backend"]["unit"] == "hermes-dashboard.service"
     assert manifest["gateway"]["installed"] is False and manifest["state"] == "done"
 
@@ -171,9 +200,10 @@ def test_the_engines_own_steps_pin_a_hermes_root_that_is_not_the_standard_one(ho
     assert engine.cmd_apply(host, _args()) == engine.EXIT_ROLLBACK_INCOMPLETE
 
     steps = engine.status_payload(host)["manual_steps"]
-    assert steps[0].startswith("HERMES_HOME=") and steps[0].endswith(" gateway stop")
+    pin = "$env:HERMES_HOME='" + str(home).replace("'", "''") + "'; " if os.name == "nt" else "HERMES_HOME="
+    assert steps[0].startswith(pin) and steps[0].endswith(" gateway stop")
     from hermes_cli.gateway_migrate_backends_lock import status_command
-    assert status_command(home).startswith("HERMES_HOME=")
+    assert status_command(home).startswith(pin)
 
 
 def test_the_gateway_install_output_is_shown_only_when_it_fails(capfd):
@@ -692,8 +722,9 @@ def test_an_unreadable_manifest_is_never_mistaken_for_no_migration(home, capsys,
     assert engine.status_payload(host)["state"] == "failed"
 
 
-def test_secret_files_are_private_from_creation(home, monkeypatch):
+def test_secret_files_are_private_from_creation(home, monkeypatch, creation_mode):
     os.chmod(home / ".env", 0o640)
+    original_mode = stat.S_IMODE((home / ".env").stat().st_mode) if os.name == "nt" else 0o640
     host = FakeHost(home)
     host.gateway_lies = True
     monkeypatch.setattr(os, "chmod", lambda *a, **k: None)  # no tightening after the fact counts
@@ -704,18 +735,27 @@ def test_secret_files_are_private_from_creation(home, monkeypatch):
         os.umask(old_umask)
     manifest = engine.read_manifest(home)
     for path in (manifest["backups"]["config"], manifest["backups"]["env"], engine.manifest_path(home)):
-        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600, path
-    assert manifest["backups"]["env_mode"] == 0o640
+        assert creation_mode(path) == 0o600, path
+    assert manifest["backups"]["env_mode"] == original_mode
 
 
-def test_a_rollback_puts_env_back_with_its_own_mode(home):
+def test_a_rollback_puts_env_back_with_its_own_mode(home, monkeypatch):
     os.chmod(home / ".env", 0o640)
+    if os.name == "nt":
+        from unittest.mock import Mock
+        original_mode = stat.S_IMODE((home / ".env").stat().st_mode)
+        chmod = Mock(wraps=os.chmod)
+        monkeypatch.setattr(os, "chmod", chmod)
     host = FakeHost(home)
     host.gateway_lies = True
 
     assert engine.cmd_apply(host, _args()) == engine.EXIT_ROLLED_BACK
 
-    assert stat.S_IMODE((home / ".env").stat().st_mode) == 0o640
+    if os.name == "nt":
+        chmod.assert_any_call(home / ".env", original_mode)
+        assert stat.S_IMODE((home / ".env").stat().st_mode) == original_mode
+    else:
+        assert stat.S_IMODE((home / ".env").stat().st_mode) == 0o640
 
 
 # --------------------------------------------------------------------------- where the run itself lives
@@ -1034,10 +1074,12 @@ def test_a_restarted_hand_started_backend_names_this_profile(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("name", [".env", "config.yaml"])
+@pytest.mark.require_symlinks
 def test_a_symlinked_env_or_config_is_refused_before_any_change(home, tmp_path, capsys, name):
     shared = tmp_path / f"shared-{name.strip('.')}"
     shared.write_bytes((home / name).read_bytes())
     os.chmod(shared, 0o644)
+    shared_mode = stat.S_IMODE(shared.stat().st_mode) if os.name == "nt" else 0o644
     (home / name).unlink()
     (home / name).symlink_to(shared)
     host = FakeHost(home)
@@ -1046,9 +1088,10 @@ def test_a_symlinked_env_or_config_is_refused_before_any_change(home, tmp_path, 
 
     assert host.calls == [] and not engine.manifest_path(home).exists()
     assert "is a symbolic link" in capsys.readouterr().out
-    assert (home / name).is_symlink() and stat.S_IMODE(shared.stat().st_mode) == 0o644
+    assert (home / name).is_symlink() and stat.S_IMODE(shared.stat().st_mode) == shared_mode
 
 
+@pytest.mark.require_symlinks
 def test_restore_refuses_when_a_file_became_a_symlink(home, tmp_path):
     host = FakeHost(home)
     assert engine.cmd_apply(host, _args()) == engine.EXIT_OK
@@ -1157,6 +1200,7 @@ def test_an_unknown_gateway_identity_needs_a_free_port_before_the_old_backend_st
 
 @pytest.mark.parametrize("mode", ["apply", "restore"])
 @pytest.mark.parametrize("name", [".env", "config.yaml"])
+@pytest.mark.require_symlinks
 def test_an_unfinished_run_is_not_recovered_while_a_file_is_a_symlink(home, tmp_path, capsys, mode, name):
     host = FakeHost(home)
     _interrupt(host)
@@ -1815,6 +1859,7 @@ def _run_cli(monkeypatch, host, **kw):
 
 
 @pytest.mark.parametrize("name", ["backend_migration", "backend_migration.json"])
+@pytest.mark.require_symlinks
 def test_a_symlinked_backup_folder_or_record_is_refused_before_anything_is_written_through_it(
         home, tmp_path, capsys, monkeypatch, name):
     outside = _through_link(home, tmp_path, name)
@@ -1831,6 +1876,7 @@ def test_a_symlinked_backup_folder_or_record_is_refused_before_anything_is_writt
 
 @pytest.mark.parametrize("name", ["backend_migration", "backend_migration.json"])
 @pytest.mark.parametrize("case", ["restore_done", "recover_by_apply", "recover_by_restore"])
+@pytest.mark.require_symlinks
 def test_restore_and_recovery_refuse_a_symlinked_backup_folder_or_record(home, tmp_path, capsys, monkeypatch,
                                                                          name, case):
     host = FakeHost(home)
@@ -1852,6 +1898,7 @@ def test_restore_and_recovery_refuse_a_symlinked_backup_folder_or_record(home, t
     assert (home / name).is_symlink()
 
 
+@pytest.mark.require_symlinks
 def test_the_dry_run_names_a_symlinked_backup_folder_as_a_blocker(home, tmp_path, capsys):
     _through_link(home, tmp_path, "backend_migration")
 
