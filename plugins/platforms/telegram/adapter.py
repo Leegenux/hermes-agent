@@ -197,7 +197,8 @@ from plugins.platforms.telegram.telegram_media_flood import TelegramMediaFloodMi
 from plugins.platforms.telegram.telegram_media_retry import unconfirmed_media_result as _unconfirmed
 from plugins.platforms.telegram import telegram_flood_window as _flood_window
 from plugins.platforms.telegram.telegram_media_fetch import (
-    cache_replied_media, fetch_telegram_file, local_root, merged_typed_text, record_typed_text)
+    cache_replied_media, fetch_telegram_file, local_root, merged_typed_text, record_typed_text,
+)
 from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id, parse_send_target, parse_telegram_message_id
 from plugins.platforms.telegram.telegram_resolved_prompt import edit_keeping_prompt
 from plugins.platforms.telegram.telegram_clarify_binding import ClarifyPrompt, tap_matches_prompt
@@ -214,7 +215,7 @@ from plugins.platforms.telegram.telegram_flood_cooldown import TelegramFloodCool
 from plugins.platforms.telegram.telegram_send_errors import LOST, classify_send_exception, explain_username_chat_not_found, is_entity_parse_error, maybe_delivered_result as _maybe_delivered_result, send_error_kind, FLOOD, UNSENT, rich_failure_result
 from plugins.platforms.telegram.telegram_split import (
     REPLY_FILE_MAX_BYTES, reply_message_count, send_reply_document, split_reply_anchor)
-from plugins.platforms.telegram.telegram_typing_gate import claim_ai_action, typing_may_fire
+from plugins.platforms.telegram.telegram_typing_gate import claim_ai_action, forget_typing_waiter, record_typing_cooldown, typing_may_fire
 from plugins.platforms.telegram.telegram_voice_mention import admit_media, cache_inbound_voice
 from plugins.platforms.telegram.telegram_group_observe import apply_group_observe_attribution, observed_media_note, shared_sender_suffix
 from plugins.platforms.telegram.telegram_picker_labels import model_button_labels
@@ -4386,7 +4387,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         await edit_keeping_prompt(self, query, edit_text)
         # Typing was paused when the approval was sent; the text /approve and /deny paths resume it too.
         if count and cb["chat_id"] is not None:
-            self.resume_typing_for_chat(str(cb["chat_id"]))
+            self.resume_typing_for_chat(str(cb["chat_id"]), metadata={"thread_id": cb.get("thread_id")})
 
     async def _handle_slash_confirm_callback(self, query, data: str, cb: dict[str, Any]) -> None:
         """``sc:<choice>:<confirm_id>`` — resolve a slash-command confirmation."""
@@ -5038,16 +5039,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             return True
         return isinstance(exc, (OSError, TimeoutError, ConnectionError, asyncio.TimeoutError))
 
-    def _record_typing_cooldown(self, chat_id: str, exc: Exception) -> None:
-        """Suppress Telegram typing refreshes for this chat after transient failures."""
-        if not hasattr(self, "_telegram_typing_cooldown_until"):
-            self._telegram_typing_cooldown_until = {}
-        retry_after = getattr(exc, "retry_after", None)
-        try:
-            delay = float(retry_after) if retry_after is not None else self._telegram_typing_cooldown_seconds
-        except (TypeError, ValueError):
-            delay = self._telegram_typing_cooldown_seconds
-        self._telegram_typing_cooldown_until[str(chat_id)] = asyncio.get_running_loop().time() + max(1.0, min(delay, 300.0))
+    _record_typing_cooldown = record_typing_cooldown
 
     # --- per-chat send ordering + flood cooldown (#114396) ---------------------------------------------
     # Both keyed by the Bot-API-normalized chat id: the text path passes the raw chat_id while the media
@@ -5102,14 +5094,29 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         slot_until[str(normalize_telegram_chat_id(chat_id))] = (
             asyncio.get_running_loop().time() + max(0.0, budget))
 
-    async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
-        """Send typing indicator.
+    TYPING_SEND_TIMEOUT_SECONDS = 1.5
 
-        ``typing_indicator: false`` is checked here, at the one ``sendChatAction`` call: the turn's
-        progress, proxy and follow-up paths call this directly, not through ``_keep_typing`` (#40885)."""
-        if not getattr(getattr(self, "config", None), "typing_indicator", True):
+    async def _keep_typing(self, chat_id: str, interval: float = 0.5, metadata=None,
+                           stop_event: asyncio.Event | None = None) -> None:
+        # Cheap admission checks cover staggered topics; the gate still paces real Bot API calls.
+        await super()._keep_typing(chat_id, interval=interval, metadata=metadata, stop_event=stop_event)
+
+    async def stop_typing(self, chat_id: str, metadata=None) -> None:
+        """Telegram has no cancel action; retire only this topic's pending admission."""
+        forget_typing_waiter(self, chat_id, metadata)
+
+    async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
+        """Send typing indicator."""
+        if not self._bot:
+            # Reconnect replaced this adapter mid-turn while the typing refresh loop keeps
+            # running on this instance: forward the heartbeat to the live adapter instead of
+            # going silent for the rest of the turn.
+            live = self._replacement_telegram_adapter()
+            if live is None:
+                return
+            await live.send_typing(chat_id, metadata=metadata)
             return
-        if not self._bot or not typing_may_fire(self, chat_id):
+        if not self._bot or not typing_may_fire(self, chat_id, metadata):
             return
         _is_dm_topic: bool = False
         message_thread_id: Optional[int] = None
@@ -6107,7 +6114,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 return self._note_instead_of_media(
                     event, f"Document '{display}' is too large or its size could not be verified. Maximum: {self._max_doc_bytes // (1024 * 1024)} MB.")
             # Screenshots/photos sent as documents take the image cache + batching path.
-            if is_image_document(doc) or ext in _TELEGRAM_IMAGE_EXTENSIONS:
+            if ext in _TELEGRAM_IMAGE_EXTENSIONS or doc_mime.startswith("image/"):
                 _, image_bytes = await fetch_telegram_file(doc, "image document", local_root(self))
                 image_ext = ext if ext in _TELEGRAM_IMAGE_EXTENSIONS else _TELEGRAM_IMAGE_MIME_TO_EXT.get(doc_mime, ".jpg")
                 try:
@@ -6196,7 +6203,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # Cache photo locally: Telegram's file URLs expire (~1 hour) before vision may run.
         if msg.photo:
             try:
-                file_obj, image_bytes = await fetch_telegram_file(msg.photo[-1], "photo", local_root(self))  # PhotoSize list: largest last
+                file_obj, image_bytes = await fetch_telegram_file(msg.photo[-1], "photo", local_root(self))
                 ext = self._ext_from_path(file_obj.file_path, [".png", ".webp", ".gif", ".jpeg", ".jpg"], ".jpg")
                 self._set_cached_media(
                     event, await cache_image_from_bytes_async(bytes(image_bytes), ext=ext), f"image/{ext.lstrip('.')}", event.message_type,
