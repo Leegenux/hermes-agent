@@ -111,17 +111,26 @@ def _root_agent(agent: Any) -> Optional[Any]:
     return cur
 
 
-def db_path_for(agent: Any) -> Optional[str]:
+def db_path_for(agent: Any, *, fallback: bool = True) -> Optional[str]:
     """The profile ``state.db`` this agent's tree writes to; None in a managed worker."""
+    from agent.agent_init_session import stand_in_interface
     from agent.runtime_session_store import is_worker_process
+    from persistence_assembly import Persistence, store_location
     if is_worker_process():
         return None
     for candidate in (_root_agent(agent), agent):
-        path = getattr(getattr(candidate, "_session_db", None), "db_path", None)
+        session_db = getattr(candidate, "_session_db", None)
+        for store in (session_db, getattr(candidate, "persistence", None), stand_in_interface(session_db)):
+            if isinstance(store, Persistence):
+                location = store_location(store.scope)
+                return str(location) if location is not None else None
+        path = getattr(session_db, "db_path", None)
         if isinstance(path, (str, Path)) and str(path):
             return os.path.abspath(str(path))
-    from hermes_constants import get_hermes_home
-    return str(get_hermes_home() / "state.db")
+    if fallback:
+        from hermes_constants import get_hermes_home
+        return str(get_hermes_home() / "state.db")
+    return None
 
 
 def profile_key_for(agent: Any) -> Optional[str]:
@@ -129,10 +138,8 @@ def profile_key_for(agent: Any) -> Optional[str]:
         value = getattr(candidate, "_delegate_profile_key", None)
         if isinstance(value, (str, Path)) and str(value):
             return os.path.normcase(os.path.abspath(str(value)))
-        path = getattr(getattr(candidate, "_session_db", None), "db_path", None)
-        if isinstance(path, (str, Path)) and str(path):
-            return os.path.normcase(os.path.abspath(str(path)))
-    return None
+    path = db_path_for(agent, fallback=False)
+    return os.path.normcase(path) if path else None
 
 
 def _owner_identity() -> dict[str, Any]:
@@ -145,12 +152,10 @@ def _write(db_path: Optional[str], fn, *, immediate: bool = True):
     treat an uncommitted collaboration admission as accepted."""
     if not db_path:
         raise CollabStoreError("no durable store for this agent (managed worker)")
-    from hermes_cli.sqlite_util import transaction
-    from tools.async_delegation import open_state_db
+    from persistence_assembly import open_persistence, profile_scope
     try:
-        with transaction(open_state_db(Path(db_path), "state.db (delegate collaboration)"),
-                         immediate=immediate) as conn:
-            return fn(conn)
+        with open_persistence(profile_scope(home=Path(db_path).parent), eager=True) as store:
+            return store.coordination.collaboration_transaction(fn, write=immediate)
     except CollabStoreError:
         raise
     except Exception as exc:

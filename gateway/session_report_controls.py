@@ -24,15 +24,13 @@ async def fence_reports(authority, session_id, control_id=None):
     """
     from gateway.session_runtime_workers import track_mutation
     from gateway.session_contract import SessionRef
-    from hermes_state_report_obligations import cancel_reports_on_conn
     control_id = control_id or 'operator-control:' + uuid.uuid4().hex
 
     async def commit_and_settle():
-        def write(conn):
-            return cancel_reports_on_conn(conn, epoch=authority.epoch,
-                profile_id=str(authority.profile_id), session_id=session_id,
-                control_id=control_id, _return_details=True)
-        details = await asyncio.to_thread(authority.db._execute_write, write)
+        details = await asyncio.to_thread(
+            authority.persistence.coordination.cancel_completion_reports, epoch=authority.epoch,
+            profile_id=str(authority.profile_id), session_id=session_id, control_id=control_id,
+        )
         paid = getattr(authority, '_completion_report_cancelled', None)
         if paid is None:
             paid = authority._completion_report_cancelled = set()

@@ -1259,6 +1259,7 @@ class _ReviewForkState:
     review_agent: Any = None
     review_messages: list[dict] = field(default_factory=list)
     review_usage: dict[str, Any] = field(default_factory=dict)
+    store: Any = None
     capacity_records: dict[str, str] = field(default_factory=dict)
 
 
@@ -1394,6 +1395,12 @@ def _run_review_in_thread(
         _set_thread_approval_callback(None)
         return
     st = _ReviewForkState()
+    # Keep a reference to the parent's store if the parent closes during review.
+    with suppress(Exception):
+        from agent.agent_init_session import agent_interface
+        if (parent_store := agent_interface(agent)) is not None:
+            from persistence_assembly import open_persistence
+            st.store = open_persistence(parent_store.scope)
     if capacity_plan:
         prompt = prompt + "\n\n" + capacity_plan.instructions()
     try:

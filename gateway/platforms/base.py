@@ -19,6 +19,9 @@ import uuid
 import weakref
 from abc import ABC, abstractmethod
 from gateway.platforms.typing_scope import TypingPauseMixin, set_typing_paused, typing_scope
+from gateway.platforms.session_model import _SessionModelSettingsMixin
+from gateway.platforms.base_kanban_media import _kanban_attachment_roots, _kanban_board_db_paths
+from gateway.runtime_footer import footer_onto_photo_caption, send_footer_unless_captioned
 from hermes_dir_acl import make_user_dir, unusable_dir_remedy
 from gateway.platforms.base_log_safety import _log_safe_path, describe_proxy_error, env_proxy_for_redaction, safe_proxy_url_for_log, safe_url_for_log
 from gateway.platforms.base_image_sniff import _looks_like_image
@@ -1771,7 +1774,7 @@ def _lazy_attr(obj: Any, name: str, factory: Callable[[], Any]) -> Any:
 _strip_media_directives = _strip_media_tag_directives
 
 
-class BasePlatformAdapter(TypingPauseMixin, ABC):
+class BasePlatformAdapter(TypingPauseMixin, _SessionModelSettingsMixin, ABC):
     """Base class for platform adapters: connect/auth, receive, send, handle media."""
 
     # ``format_message`` renders ``` fences as real code blocks (tool-progress then sends a bare
@@ -3245,6 +3248,7 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
         """Refresh the typing indicator every ``interval`` seconds until cancelled (platform typing
         state expires after ~5s). Chats in ``_typing_paused`` are skipped (approval waits — Slack's
         setStatus disables the compose box). Each ``send_typing`` is bounded by a sub-interval timeout."""
+        scope = typing_scope(self.platform, chat_id, metadata)
         _send_typing_timeout = getattr(self, 'TYPING_SEND_TIMEOUT_SECONDS', max(0.25, min(1.5, interval - 0.25)))
         try:
             while True:
@@ -3252,8 +3256,8 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
                     return
                 if not self.typing_is_paused(chat_id, metadata):
                     try:
-                        await asyncio.wait_for(self.send_typing(chat_id, metadata=metadata),
-                                               timeout=_send_typing_timeout)
+                        async with asyncio.timeout(_send_typing_timeout):
+                            await self.send_typing(chat_id, metadata=metadata)
                     except TimeoutError:
                         pass  # Slow network — abandon this tick, stay on schedule.
                     except Exception as typing_err:
@@ -3281,7 +3285,7 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
 
     async def _stop_typing_refresh(
         self, chat_id: str, typing_task: asyncio.Task | None = None, *, metadata=None,
-        timeout: float = 0.5, stop_attempts: int = 2) -> None:
+        timeout: float = 0.5, stop_attempts: int = 2, event: Optional[MessageEvent] = None) -> None:
         """Stop the refresh task and platform typing state as one operation."""
         scope = typing_scope(self.platform, chat_id, metadata)
         self._typing_paused.add(scope)
@@ -4108,7 +4112,7 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
                 from gateway.completion_report_delivery import bind_report_delivery
                 authority = report_delivery['authority']
                 def bind(conn):
-                    return bind_report_delivery(authority.db, epoch=authority.epoch,
+                    return bind_report_delivery(None, epoch=authority.epoch,
                         admission_id=report_delivery['admission_id'], report_ids=report_delivery['report_ids'],
                         obligation_id=obligation_id, response=text_content, _conn=conn)
                 bind_options['_bind_on_conn'] = bind
@@ -4224,16 +4228,19 @@ class BasePlatformAdapter(TypingPauseMixin, ABC):
                 chat_id=event.source.chat_id, images=images, metadata=metadata, human_delay=human_delay)
         except Exception as batch_err:
             logger.warning("[%s] Error batching images: %s", self.name, batch_err, exc_info=True)
-            record_delivery(SendResult(success=False, error=str(batch_err)))
-            return
+            result = SendResult(success=False, error=str(batch_err))
         record_delivery(result)
+        await send_footer_unless_captioned(self, event.source.chat_id, images, result, metadata, record_delivery)
         if not getattr(result, "success", False):
             from urllib.request import url2pathname
-            paths = [(url2pathname(u[7:]) if u.startswith("file://") else u) for u, _alt in images]
+            raw_response = getattr(result, "raw_response", None)
+            deferred = (raw_response.get("deferred") or ()) if isinstance(raw_response, dict) else ()
+            paths = [(url2pathname(u[7:]) if u.startswith("file://") else u)
+                     for u, _alt in images if u not in deferred]
             for path in paths:
                 stage_media_failure_note(self, event, path, result)
-            await self._notify_media_delivery_failure(
-                event.source.chat_id, paths[0] if paths else "", metadata=metadata)
+            if paths:
+                await self._notify_media_delivery_failure(event.source.chat_id, paths[0], metadata=metadata)
 
     async def send_final_ledgered(
         self, event: MessageEvent, session_key: str, text_content: str, metadata: dict[str, Any], *,

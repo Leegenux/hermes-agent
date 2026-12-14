@@ -21,8 +21,8 @@ class StartupOwner:
 
     async def wait_previous(self, authority, route):
         if authority is not self.authority or route != self.route:
-            from hermes_state_runtime import RuntimeStoreError
-            raise RuntimeStoreError('stale_generation', field='route')
+            from persistence.core.errors import AuthorityRefusal
+            raise AuthorityRefusal('stale_generation', field='route')
         previous = self.previous
         while previous is not None:
             if previous.epoch == self.epoch or previous.admission_started:

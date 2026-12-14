@@ -369,7 +369,9 @@ from gateway.platforms.base import (
     safe_url_for_log,
 )
 from gateway.platforms.base_log_safety import scrub_urls_in_text
-from gateway.platforms.helpers import cancel_task
+from gateway.platforms.helpers import (
+    bypasses_chat_order, cancel_task, chat_ordered_work, spoken_mention_clips, voice_mention_gate_enabled,
+)
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import caption_is_command
 from utils import env_int

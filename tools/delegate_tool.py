@@ -137,8 +137,11 @@ def _open_child_session_db(parent_agent) -> Any:
     if parent_session_db is None:
         return None
     with _quiet("subagent: failed to open dedicated session store; child persistence disabled", exc_info=True):
+        from agent.agent_init_session import stand_in_interface
         from persistence_assembly import Persistence, open_persistence, profile_scope
         parent_persistence = getattr(parent_agent, "persistence", None)
+        if not isinstance(parent_persistence, Persistence):
+            parent_persistence = stand_in_interface(parent_session_db)
         if isinstance(parent_session_db, Persistence):
             scope = parent_session_db.scope
         elif isinstance(parent_persistence, Persistence):
@@ -328,7 +331,8 @@ def _build_child_agent(
                         (lambda text: _safe_progress(child_progress_cb, "_thinking", text) if text else None)
                         if child_progress_cb else None
                     ),
-                    session_db=child_session_db, parent_session_id=parent_sid, request_overrides=request_overrides,
+                    session_db=child_session_db, persistence=child_persistence, parent_session_id=parent_sid,
+                    request_overrides=request_overrides,
                     session_id=session_id or getattr(child_session_db, "reserved_session_id", None),
                     tool_progress_callback=child_progress_cb,
                     iteration_budget=None,  # fresh budget per subagent
@@ -436,7 +440,7 @@ def _run_single_child(
         child_pool, leased_cred_id = _lease_child_credential(child)
         # Heartbeat keeps the parent's _last_activity_ts moving so the gateway inactivity timeout doesn't fire while
         # the child works; once the child looks stale (see _HEARTBEAT_STALE_CYCLES_*) it also ends await_child's wait.
-        heartbeat = _start_heartbeat(child, parent_agent, task_index)
+        heartbeat = _Heartbeat(child, parent_agent, task_index)
         # TUI/RPC registry entry (kill/pause/status by subagent_id); None for test
         # doubles without a stable id. Unregistered in the finally block.
         _subagent_id = _register_child(

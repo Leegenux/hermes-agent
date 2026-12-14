@@ -15,6 +15,7 @@ import hermes_yaml as yaml
 import pytest
 
 from hermes_state import SessionDB
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.waiting import wait_until
 from tools.process_registry import process_registry
 
@@ -49,10 +50,10 @@ class _ScriptedModel:
         def run_conversation(user_message, conversation_history=None, **_):
             self.turns.append({"session_id": child.session_id, "message": user_message,
                                "history": conversation_history, "home": str(get_hermes_home())})
-            db.create_session(child.session_id, "subagent", parent_session_id=kw.get("parent_session_id"))
+            seed_session(db, child.session_id, "subagent", parent_session_id=kw.get("parent_session_id"))
             reply = f"done: {user_message}"
-            db.append_message(child.session_id, "user", user_message)
-            db.append_message(child.session_id, "assistant", reply)
+            seed_messages(db, child.session_id, {"role": "user", "content": user_message})
+            seed_messages(db, child.session_id, {"role": "assistant", "content": reply})
             return {"final_response": reply, "completed": True, "api_calls": 1}
 
         child.run_conversation.side_effect = run_conversation

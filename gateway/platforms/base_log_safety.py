@@ -8,6 +8,7 @@ from agent.redact import _LOG_UNSAFE_CHARS  # one class for the formatter and mo
 
 _UNSAFE_URL_PLACEHOLDER = "<unparseable URL redacted>"
 _FILE_NAME = re.compile(r"[\w-]{1,40}\.[A-Za-z0-9]{1,5}")
+_URL_IN_TEXT = re.compile(r"https?://[^\s'\"()<>]+", re.IGNORECASE)
 # A host worth naming: a DNS name / IPv4 (``\w`` keeps IDN) or an IPv6 literal with a zone id.
 _PLAUSIBLE_HOST = re.compile(r"[\w.-]+|[0-9a-f:.]+(%[\w.-]+)?")
 # A URL that is nothing but ``scheme://host[:port]`` (trailing slashes allowed): the only shape whose
@@ -71,6 +72,11 @@ def safe_url_for_log(url: str, max_len: int = 80) -> str:
         basename = ""
     tail = "" if path in ("", "/") else f"/.../{basename}" if basename else "/..."
     return _fit(f"{parsed.scheme}://{authority}{tail}", max_len)
+
+
+def scrub_urls_in_text(text: str, max_len: int = 160) -> str:
+    """Redact credentials and query strings in HTTP URLs embedded in log messages."""
+    return _URL_IN_TEXT.sub(lambda match: safe_url_for_log(match[0]), str(text))[:max_len]
 
 
 def safe_proxy_url_for_log(url: str, max_len: int = 80) -> str:
@@ -184,13 +190,7 @@ def _shown_in_full(proxy: str) -> bool:
     return bool(canonical) and safe_proxy_url_for_log(proxy, max_len=len(proxy) + 64) == canonical
 
 
-_URL_IN_TEXT = re.compile(r"https?://[^\s'\"()<>]+")
-
-
-def scrub_urls_in_text(text: str, max_len: int = 160) -> str:
-    """Render a log message with every URL reduced to its log-safe form.
-
-    Exception strings embed the request URL (an httpx ``HTTPStatusError`` keeps it verbatim) and
-    inbound-media URLs carry signatures in their query string, so a message is not safe to log as-is.
-    """
-    return _URL_IN_TEXT.sub(lambda m: safe_url_for_log(m.group(0)), str(text))[:max_len]
+def _log_safe_path(path: str) -> str:
+    """Return a single-line, length-bounded path for log output: a model-emitted path must not forge a
+    log line."""
+    return _LOG_UNSAFE_CHARS.sub("?", str(path))[:200]

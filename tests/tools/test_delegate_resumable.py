@@ -20,7 +20,9 @@ from tests.tools.test_delegate_continue import _completion, _parent, _ScriptedMo
 
 def _db_rows(parent):
     import sqlite3
-    conn = sqlite3.connect(parent._session_db.db_path)  # health: allow HX015 -- test reads a temp-home store
+    from tools.delegate_tool_collab import db_path_for
+
+    conn = sqlite3.connect(db_path_for(parent, fallback=False))  # health: allow HX015 -- test reads a temp-home store
     try:
         return {sid: (state, pinned, {**json.loads(raw), "stop_cause": cause}) for sid, state, pinned, raw, cause in
                 conn.execute("SELECT subagent_id, state, pinned, record_json, stop_cause FROM resumable_subagents")}
@@ -147,8 +149,9 @@ def test_a_resumable_childs_isolation_worktree_survives_its_stop_and_continue_ru
     (repo / "a.txt").write_text("a")
     _git("add", "a.txt", cwd=repo)
     _git("commit", "-qm", "init", cwd=repo)
-    monkeypatch.setattr("tools.delegate_tool._get_worktree_isolation", lambda: True)
+    monkeypatch.setattr("tools.delegate_tool_child_run._get_worktree_isolation", lambda: True)
     monkeypatch.setattr("tools.delegate_tool._resolve_workspace_hint", lambda _p: str(repo))
+    monkeypatch.setattr("tools.delegate_tool_child_run._resolve_workspace_hint", lambda _p: str(repo))
     started, release = threading.Event(), threading.Event()
     model = _ScriptedModel()
 
@@ -196,7 +199,7 @@ def test_crashed_childs_worktree_survives_the_sweep_until_its_record_expires(tmp
     from hermes_cli.worktree_sweep import plan_sweep, run_sweep, sweep_settings
     from hermes_state import SessionDB
     from tools.async_delegation import recover_abandoned_delegations
-    from tools.delegate_tool_resumable import _upsert
+    from tools.delegate_tool_resumable import _upsert, _write
     from hermes_constants import get_hermes_home
 
     repo = tmp_path / "repo"
@@ -211,12 +214,10 @@ def test_crashed_childs_worktree_survives_the_sweep_until_its_record_expires(tmp
     SessionDB(db_path=get_hermes_home() / "state.db").close()
 
     db = get_hermes_home() / "state.db"
-    conn = sqlite3.connect(db)  # health: allow HX015 -- test seeds a temp-home store
-    with conn:
-        _upsert(conn, "sa-crash", {"session_id": "s", "cwd": str(tree), "owner_pid": 2 ** 22 + 7,
-                                   "owners": ["parent-sess"], "worktrees_at_start": [str(repo)]},
-                state="running", pinned=True, expires_at=time.time() + 3600)
-    conn.close()
+    assert _write(db, lambda ledger: _upsert(ledger, "sa-crash", {
+        "session_id": "s", "cwd": str(tree), "owner_pid": 2 ** 22 + 7,
+        "owners": ["parent-sess"], "worktrees_at_start": [str(repo)],
+    }, state="running", pinned=True, expires_at=time.time() + 3600, expected=None))
     recover_abandoned_delegations()
     old = time.time() - 30 * 3600
     git_dir = repo / ".git" / "worktrees" / "subagent-sa-crash"

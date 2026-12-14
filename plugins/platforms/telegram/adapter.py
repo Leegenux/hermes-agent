@@ -196,7 +196,9 @@ from plugins.platforms.telegram.telegram_text_photo_pairing import (
 from plugins.platforms.telegram.telegram_media_flood import TelegramMediaFloodMixin
 from plugins.platforms.telegram.telegram_media_retry import unconfirmed_media_result as _unconfirmed
 from plugins.platforms.telegram import telegram_flood_window as _flood_window
-from plugins.platforms.telegram.telegram_media_fetch import fetch_telegram_file
+from plugins.platforms.telegram.telegram_media_fetch import (
+    cache_replied_media, fetch_telegram_file, merged_typed_text, record_typed_text,
+)
 from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id, parse_send_target, parse_telegram_message_id
 from plugins.platforms.telegram.telegram_resolved_prompt import edit_keeping_prompt
 from plugins.platforms.telegram.telegram_clarify_binding import ClarifyPrompt, tap_matches_prompt
@@ -5103,16 +5105,6 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             asyncio.get_running_loop().time() + max(0.0, budget))
 
     TYPING_SEND_TIMEOUT_SECONDS = 1.5
-
-    async def _keep_typing(self, chat_id: str, interval: float = 0.5, metadata=None,
-                           stop_event: asyncio.Event | None = None) -> None:
-        await super()._keep_typing(chat_id, interval=interval, metadata=metadata, stop_event=stop_event)
-
-    async def stop_typing(self, chat_id: str, metadata=None) -> None:
-        forget_typing_waiter(self, chat_id, metadata)
-
-    async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
-        """Send typing indicator.
 
     async def _keep_typing(self, chat_id: str, interval: float = 0.5, metadata=None,
                            stop_event: asyncio.Event | None = None) -> None:

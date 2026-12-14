@@ -67,11 +67,12 @@ async def _admit(profile_home_path: Path, root_session_id: str, text: str,
                  message_id: str, tree_id: str) -> dict[str, Any]:
     """Admit on the owner loop; runs inside the gateway process and its profile scope."""
     from gateway.session_cron import owner_for_home
+    from persistence import SessionId
     bound = owner_for_home(profile_home_path)
     if bound is None:
         return _refusal("target_idle", "no live gateway owns this profile")
     authority, _loop = bound
-    if _norm(Path(authority.db.db_path).parent) != _norm(profile_home_path):
+    if _norm(authority.persistence.scope.profile_dir) != _norm(profile_home_path):
         return _refusal("wrong_profile", "the owner loop does not serve this tree's state.db")
 
     root_sid = str(root_session_id or "")
@@ -82,11 +83,11 @@ async def _admit(profile_home_path: Path, root_session_id: str, text: str,
     if not isinstance(owner_sid, str) or not owner_sid:
         return _refusal("unknown_target")
 
-    row = authority.db.get_session(owner_sid)
+    row = authority.persistence.sessions.get(SessionId(owner_sid))
     if row is None:
         return _refusal("unknown_target", "the addressed root has no stored session here")
     expected_profile = str(getattr(authority, "profile_id", "") or "default")
-    row_profile = str(row.get("profile_name") or "")
+    row_profile = str(row.profile_name or "")
     if row_profile and row_profile != expected_profile:
         return _refusal("wrong_profile", "the stored root belongs to another profile")
 
@@ -117,14 +118,14 @@ async def _admit(profile_home_path: Path, root_session_id: str, text: str,
         return _refusal("no_route", "no adapter serves the root route")
 
     from gateway.session_automation import admit_route_wake
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     token = f"{tree_id}:{message_id}"
     try:
         receipt = await admit_route_wake(
             authority.runner, adapter, source, text, WAKE_PRODUCER,
             token=token, return_receipt=True,
         )
-    except RuntimeStoreError as exc:
+    except AuthorityRefusal as exc:
         return _refusal("route_refused", str(getattr(exc, "reason", None) or exc))
     except Exception as exc:  # health: allow BLE001 -- an admission that may have committed is unknown
         return _refusal("wake_outcome_unknown", str(exc), unknown=True)
@@ -176,25 +177,24 @@ async def _cancel(profile_home_path: Path, root_session_id: str,
         return 0
     authority, _loop = bound
     from gateway.session_contract import SessionActor, SessionRef
-    from hermes_state_runtime import RuntimeStoreError, list_session_admissions
+    from persistence.core.errors import AuthorityRefusal
     ref = SessionRef(authority.profile_id, str(root_session_id))
     actor = SessionActor("agent-collab-stop", authority.profile_id,
                          frozenset({"session:submit", "session:read", "session:control", "session:operator"}),
                          "collab")
-    rows = await asyncio.to_thread(list_session_admissions, authority.db,
-                                   session_id=str(root_session_id), pending_only=False)
+    rows = await asyncio.to_thread(authority.persistence.admissions.list, session_id=str(root_session_id))
     cancelled = 0
     for row in rows:
-        if admission_id and row.get("admission_id") != admission_id:
+        if admission_id and row.admission_id != admission_id:
             continue
-        if row.get("status") != "queued":
+        if row.status != "queued":
             continue
-        if not str(row.get("request_id") or "").startswith('["agent-collab"'):
+        if not row.request_id.startswith('["agent-collab"'):
             continue
         try:
-            await authority.cancel_queued(actor, ref, row["admission_id"])
+            await authority.cancel_queued(actor, ref, row.admission_id)
             cancelled += 1
-        except RuntimeStoreError:
+        except AuthorityRefusal:
             continue  # claimed meanwhile; the native interrupt path owns it
     return cancelled
 

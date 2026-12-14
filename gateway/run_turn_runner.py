@@ -820,9 +820,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # Slack's assistant_threads_setStatus disables the compose box, so the user can't type
         # /approve while "is thinking..." shows. Pausing stops _keep_typing re-setting it; resumed
         # in approve/deny.
-        from gateway.platforms.typing_scope import set_typing_paused
-        set_typing_paused(adapter, ctx._status_chat_id, paused=True, metadata=ctx._status_thread_metadata)
-        self._close_native_stream_boundary("Approval")
+        if not background:
+            from gateway.platforms.typing_scope import set_typing_paused
+            set_typing_paused(adapter, ctx._status_chat_id, paused=True, metadata=ctx._status_thread_metadata)
+            self._close_native_stream_boundary("Approval")
         # Redact credentials before display: the raw command string can carry secrets. Both the button and plain-text paths use this value.
         cmd = _redact_approval_command(approval_data.get("command", ""))
         desc = _redact_approval_command(approval_data.get("description")) or ea_default_reason_text()

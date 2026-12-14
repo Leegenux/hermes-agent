@@ -1,5 +1,7 @@
 """A stored ConnectError reply must reach the existing timer, not require a restart."""
 import asyncio
+import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,16 +12,21 @@ from gateway import run_startup
 from gateway.config import Platform
 from gateway.platforms.base import SendResult
 from gateway.run import GatewayRunner
+from persistence.sqlite.gateway import _delivery_ledger
+from persistence_assembly import profile_scope
 
 
 @pytest.mark.asyncio
 async def test_existing_timer_delivers_after_two_network_failures(tmp_path, monkeypatch):
     now = [1000.0]
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
+    scope = profile_scope(home=tmp_path)
+    db_path = tmp_path / "state.db"
+    monkeypatch.setattr(dl, "_scope", lambda: scope)
     monkeypatch.setattr(dl, "_owner_stamp", lambda: (12345, 67890))
     monkeypatch.setattr(dl, "ledger_enabled", lambda: True)
     clock = SimpleNamespace(time=lambda: now[0])
     monkeypatch.setattr(dl, "time", clock)
+    monkeypatch.setattr(_delivery_ledger, "time", clock)
     monkeypatch.setattr(run_startup, "time", clock)
     local_asyncio = SimpleNamespace(**{name: getattr(asyncio, name) for name in dir(asyncio)})
 
@@ -50,7 +57,7 @@ async def test_existing_timer_delivers_after_two_network_failures(tmp_path, monk
         adapter_profile="default",
     )
     dl.mark_failed("stalled", "httpx.ConnectError: ")
-    with dl._connect() as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute("UPDATE delivery_obligations SET attempts=2 WHERE obligation_id='stalled'")
 
     runner._schedule_flood_redelivery(Platform.TELEGRAM, profile="default")
@@ -63,7 +70,7 @@ async def test_existing_timer_delivers_after_two_network_failures(tmp_path, monk
     adapter.send.assert_awaited_once()
     assert adapter.send.await_args.kwargs["content"].endswith("original stored answer")
     assert adapter.send.await_args.kwargs["metadata"] == {"thread_id": "57"}
-    with dl._connect() as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute(
             "SELECT state,attempts FROM delivery_obligations WHERE obligation_id='stalled'"
         ).fetchone() == ("delivered", 3)

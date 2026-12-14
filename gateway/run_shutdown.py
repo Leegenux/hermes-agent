@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager, nullcontext, suppress
+from contextvars import Context
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -40,6 +41,15 @@ from gateway.shutdown_watchdog import arm_shutdown_watchdog, disarm_after_teardo
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
+
+
+def _active_async_delegation_count() -> int:
+    """Return active background delegation count without blocking shutdown."""
+    try:
+        from tools.async_delegation import active_count
+        return active_count()
+    except Exception:
+        return 0
 
 
 def _exit_with_failure_verdict(runner) -> bool:
@@ -176,7 +186,11 @@ def _effective_watchdog_leash(runner: object) -> float:
     return effective_stop_watchdog_delay(runner, resolve_shutdown_watchdog_delay(effective_stop_drain_timeout(runner)))
 
 
-class GatewayShutdownMixin(GatewayRestartControlMixin, GatewaySessionEndMixin):
+class GatewayShutdownMixin(
+    GatewayRestartControlMixin,
+    GatewaySessionEndMixin,
+    GatewayHomeShutdownNoticeMixin,
+):
     """Stop/drain/restart, scale-to-zero and active-work accounting methods for GatewayRunner."""
 
     @dataclasses.dataclass

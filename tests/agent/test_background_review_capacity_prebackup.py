@@ -36,7 +36,7 @@ def test_full_original_is_durable_before_native_fork_can_generate_candidate(monk
         assert cap['state'] == 'backup' and cap['source_manifest']
         if kind == 'skills':
             root = get_hermes_home() / cap['snapshot_relative']
-            assert (root / 'assets/raw.bin').read_bytes() == bytes(range(256))
+            assert (root / 'assets/raw.fixture').read_bytes() == bytes(range(256))
             assert (root / 'scripts/empty').is_dir()
         seen.append(backups[0])
     observe_fork(monkeypatch, before_model)
@@ -91,16 +91,16 @@ def test_model_time_source_drift_retains_pre_model_original_and_never_overwrites
         backup = next(r for r in wa.list_pending('skills') if r['action'] == 'capacity_backup')
         cap = backup['metadata']['capacity']
         snapshot = get_hermes_home() / cap['snapshot_relative']
-        original = (snapshot / 'assets/raw.bin').read_bytes()
-        live = Path(cap['source_root']) / 'assets/raw.bin'
+        original = (snapshot / 'assets/raw.fixture').read_bytes()
+        live = Path(cap['source_root']) / 'assets/raw.fixture'
         live.write_bytes(b'new user bytes during model')
         captured.append((snapshot, live, original))
     observe_fork(monkeypatch, change_after_backup)
     reply, _, _, after, _ = stage_skill_fixture(monkeypatch)
     assert reply.get('success') is False and not reply.get('staged'), reply
     snapshot, live, original = captured[0]
-    assert (snapshot / 'assets/raw.bin').read_bytes() == original == bytes(range(256))
-    assert live.read_bytes() == after['assets/raw.bin'] == b'new user bytes during model'
+    assert (snapshot / 'assets/raw.fixture').read_bytes() == original == bytes(range(256))
+    assert live.read_bytes() == after['assets/raw.fixture'] == b'new user bytes during model'
 
 
 def test_native_callback_reports_draft_without_claiming_capacity_installed(monkeypatch):

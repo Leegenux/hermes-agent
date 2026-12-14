@@ -1,22 +1,24 @@
 import json
 from types import SimpleNamespace
 import pytest
-from hermes_state import SessionDB
-import hermes_state_runtime as rt
+from gateway.session_authority import admission_row
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
 
 
 @pytest.mark.asyncio
 async def test_trusted_scope_roundtrip_prepares_without_confirming(tmp_path):
     from gateway.completion_report_scope import report_turn, completion_scope, prepare_response
     from hermes_state_report_obligations import get_report
-    with SessionDB(db_path=tmp_path/'state.db') as db:
-        db.create_session('s',source='test')
-        epoch=rt.begin_runtime_epoch(db,instance_id='test')
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        seed_session(store, 's', 'test')
+        epoch=store.runtime.begin_epoch(instance_id='test')
         identity='["async_delegation","scope-test",""]'
-        rt.admit_session_input(db,epoch=epoch,principal_id='automation:route',session_id='s',request_id=identity,
+        store.admissions.admit(epoch=epoch,principal_id='automation:route',session_id='s',request_id=identity,
             payload={'text':'finished','local_automation_v1':{'owner':'s','route':'route','identity':identity}})
-        row=rt.claim_session_input(db,epoch=epoch,session_id='s')
-        authority=SimpleNamespace(db=db,epoch=epoch,profile_id='default',runner=SimpleNamespace())
+        row=admission_row(store.admissions.claim(epoch=epoch,session_id='s'))
+        authority=SimpleNamespace(persistence=store,epoch=epoch,profile_id='default',runner=SimpleNamespace())
         event=SimpleNamespace(text='finished')
         async with report_turn(authority,row,event):
             scope=completion_scope.get()
@@ -24,7 +26,7 @@ async def test_trusted_scope_roundtrip_prepares_without_confirming(tmp_path):
             raw=json.dumps({'v':1,'side_response':'side','reports':[{'identity':identity,'text':'report'}],'unreported':[]})
             captured={'result':{'final_response':raw,'messages':[]}}
             assert await prepare_response(authority,row,raw,captured)=='side\n\nreport'
-            saved=get_report(db,scope['reports'][0]['report_id'])
+            saved=get_report(raw_holder(store),scope['reports'][0]['report_id'])
             assert saved['state']=='preparing' and saved['prepared_output']['text']=='report'
         assert completion_scope.get() is None
         assert authority.runner._completion_report_scopes=={}

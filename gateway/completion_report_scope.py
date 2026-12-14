@@ -6,7 +6,6 @@ import hashlib
 import json
 
 from gateway.completion_report_protocol import format_instruction, parse_receipt, ReceiptError
-from hermes_state_runtime import RuntimeStoreError
 
 completion_scope = ContextVar('completion_report_scope', default=None)
 
@@ -39,6 +38,7 @@ async def report_turn(authority, row, event):
         return
     _, identities, route = found
     from hermes_state_report_obligations import create_report_on_conn, control_revision_on_conn
+    from hermes_state_runtime import RuntimeStoreError
     profile_id = str(authority.profile_id)
     continuation = row['payload'].get('completion_report_continuation_v1')
     def create(conn):
@@ -65,7 +65,7 @@ async def report_turn(authority, row, event):
         return [create_report_on_conn(conn, epoch=authority.epoch, profile_id=profile_id,
             admission_id=row['admission_id'], identity=identity, generation=row['generation'], revision=revision)
             for identity in identities]
-    reports = await asyncio.to_thread(authority.db._execute_write, create)
+    reports = await asyncio.to_thread(authority.persistence.coordination.write_completion_reports, create)
     scope = {'identities': identities, 'reports': reports, 'route': route,
              'admission_id': row['admission_id'], 'redirected': False, 'continuation': continuation is not None}
     scopes = getattr(authority.runner, '_completion_report_scopes', None)
@@ -98,6 +98,8 @@ async def prepare_response(authority, row, response, captured):
     scope = completion_scope.get()
     if scope is None:
         return response
+    from hermes_state_runtime import RuntimeStoreError
+
     result = captured.get('terminal_result', captured.get('result', {}))
     if result.get('interrupted') or result.get('failed') or result.get('error') or response is None:
         from hermes_state_report_obligations import _load, _save, _REPORT, _check_revision
@@ -116,7 +118,7 @@ async def prepare_response(authority, row, response, captured):
                     raise
                 report['state'] = 'unknown'
                 _save(conn, _REPORT + original['report_id'], report)
-        await asyncio.to_thread(authority.db._execute_write, fail_closed)
+        await asyncio.to_thread(authority.persistence.coordination.write_completion_reports, fail_closed)
         safe = None if result.get('interrupted') or response is None else '⚠️ 完成汇报回合失败，结果已保留，尚未确认送达。'
         result['final_response'] = safe or ''
         return safe
@@ -155,7 +157,7 @@ async def prepare_response(authority, row, response, captured):
                         report['state'] = 'unknown'  # the bounded continuation never schedules itself
             _save(conn, _REPORT + original['report_id'], report)
     try:
-        await asyncio.to_thread(authority.db._execute_write, stage)
+        await asyncio.to_thread(authority.persistence.coordination.write_completion_reports, stage)
     except RuntimeStoreError as exc:
         if exc.reason == 'stale_generation':
             return ''  # a real /stop or /new superseded this turn: never resurrect a reply

@@ -3,7 +3,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import pytest
-from tests.gateway.test_completion_report_delivery import prepared
+from tests.gateway.test_completion_report_delivery import prepared, record_bound_report
 from tests.gateway.test_032_safety_guards import adapter_and_event
 from gateway import delivery_ledger as ledger
 from gateway.platforms.base import SendResult
@@ -63,7 +63,7 @@ async def test_format_failure_recovers_full_tail_on_native_path(prepared,monkeyp
 async def test_stop_blocks_already_claimed_native_retry(prepared,monkeypatch):
     db,epoch,row,report=prepared
     adapter,_event=adapter_and_event(monkeypatch,db,epoch,row,report)
-    delivery.bind_report_delivery(db,epoch=epoch,admission_id=row['admission_id'],report_ids=[report['report_id']],obligation_id='oid',response='report')
+    record_bound_report(db,epoch,row,report)
     ledger.mark_failed('oid','network outage')
     claims=ledger.sweep_failed_for_runtime('discord',now=time.time()+60,profile='default')
     assert len(claims)==1

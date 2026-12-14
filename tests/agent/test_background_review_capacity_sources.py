@@ -36,7 +36,7 @@ def seed(monkeypatch, tmp_path, kind, *, disabled=False, backup=False, foreign=F
     (root / 'scripts/empty').mkdir(parents=True)
     (root / 'SKILL.md').write_bytes(HEADER.encode() + b'Keep upstream attribution.\n')
     (root / CHILD).write_bytes(CANDIDATE.encode() * 200)
-    (root / 'assets/raw.bin').write_bytes(bytes(range(256)))
+    (root / 'assets/raw.fixture').write_bytes(bytes(range(256)))
     (root / 'scripts/do-not-run.py').write_bytes(b'raise RuntimeError("NEVER EXECUTE")\n')
     cfg = {'auxiliary': {'background_review': {'enabled': True, 'capacity_consolidation': True}},
            'skills': {}}
@@ -136,7 +136,7 @@ def test_enabled_installed_source_is_discovered_and_committed_with_complete_hist
     assert any(v['state'] == 'committed' for v in scope.commit_results.values()), scope.commit_errors
     assert (root / CHILD).read_bytes() == CANDIDATE.encode()
     assert (root / 'SKILL.md').read_bytes() == before['SKILL.md']
-    assert snapshot(root)['assets/raw.bin'] == before['assets/raw.bin']
+    assert snapshot(root)['assets/raw.fixture'] == before['assets/raw.fixture']
     assert snapshot(root)['scripts/do-not-run.py'] == before['scripts/do-not-run.py']
     assert (root / 'scripts/empty').is_dir()
     assert any('1 skill commit(s) verified' in str(x) for x in delivered), delivered
@@ -189,7 +189,7 @@ def test_external_commit_rechecks_current_identity_and_ordinary_guards(monkeypat
                 cfg['skills']['external_dirs'] = []
                 (home / 'config.yaml').write_text(json.dumps(cfg))
         else:
-            (root / 'assets/raw.bin').write_bytes(b'UPSTREAM PACKAGE UPDATE')
+            (root / 'assets/raw.fixture').write_bytes(b'UPSTREAM PACKAGE UPDATE')
 
     captured, _ = transaction(monkeypatch, root, name, damage=mutate)
     assert captured['reply'].get('staged'), captured['reply']
@@ -197,7 +197,7 @@ def test_external_commit_rechecks_current_identity_and_ordinary_guards(monkeypat
     assert captured['scope'].commit_errors
     after = snapshot(root)
     if damage == 'source':
-        assert after['assets/raw.bin'] == b'UPSTREAM PACKAGE UPDATE'
+        assert after['assets/raw.fixture'] == b'UPSTREAM PACKAGE UPDATE'
         assert after[CHILD] == before[CHILD]
     else:
         assert after == before

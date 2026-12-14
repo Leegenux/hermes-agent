@@ -147,7 +147,7 @@ async def test_stop_uses_zero_chat_and_cron_budgets_only_for_force(force, monkey
 @pytest.mark.asyncio
 async def test_force_escalation_breaks_an_active_stop_drain():
     runner, _ = make_restart_runner()
-    runner._drain_work_counts = lambda: (1, 1, 1, 1)
+    runner._drain_work_counts = lambda: (1, 1, 1, 1, 0)
     waiting = asyncio.Event()
     runner._update_runtime_status = lambda *_args: waiting.set()
     drain = asyncio.create_task(runner._drain_active_agents(1800, 1800))

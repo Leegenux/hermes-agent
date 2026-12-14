@@ -22,16 +22,20 @@ from typing import Any, Dict, List, Optional
 
 from gateway.dead_targets import classify_dead_error
 from hermes_constants import get_process_hermes_home
-from persistence.authority.coordination import ClaimedObligation, OwnerStamp, RetryDue
+from persistence.authority.coordination import (
+    OBLIGATION_MAX_ATTEMPTS as MAX_ATTEMPTS,
+    OBLIGATION_RUNTIME_RETRY_SECONDS,
+    OBLIGATION_STALE_AFTER_SECONDS as STALE_AFTER_SECONDS,
+    ClaimedObligation,
+    OwnerStamp,
+    RetryDue,
+)
 
 logger = logging.getLogger(__name__)
 _DB_LOCK = threading.Lock()
 
 # Redelivery policy knobs (deliberately not config — the ledger is gated by
 # ``gateway.delivery_ledger`` and these only matter in the rare recovery path).
-MAX_ATTEMPTS = 20
-RETRY_WINDOW_SECONDS = 30 * 60
-STALE_AFTER_SECONDS = 24 * 60 * 60
 
 # Visible prefixes for redeliveries that might duplicate an already-received message (crash mid-send /
 # post-rejection retry) — honest at-least-once. Runtime recovery uses a distinct marker: no restart
@@ -53,7 +57,7 @@ FLOOD_MARKER = ("♻️ Recovered reply — the messaging platform's rate limit 
 # with the attempts already spent, so a platform-side outage is not hammered by the redelivery timer.
 # A whole-chat death (blocked bot, deleted group, deactivated user) is never retried: the target is gone.
 _RUNTIME_RETRYABLE_ERRORS = frozenset({"send_path_degraded"})
-# Short initial backoff, then a capped wait; recovery never requires a process restart.
+# After the first tier, back off at two-minute intervals until the runtime budget runs out.
 _RETRY_BACKOFF_SECONDS = (30.0, 120.0)
 
 # A final send the platform refused with flood control is the other transient case: a 429 means the
@@ -148,11 +152,10 @@ def flood_not_before(updated_at: Any, last_error: Any) -> float:
 def retry_not_before(updated_at: Any, last_error: Any, attempts: Any) -> Optional[float]:
     """Earliest moment a failed row may be resent, or ``None`` for a row the runtime must leave alone:
     a flood refusal keeps the platform's own wait, an allowlisted reconnect error is due at once, a
-    whole-chat death is final, and any other rejection backs off by the attempts already spent.
-    One attempt remains reserved for boot recovery; runtime sweeps separately bound reply age."""
-    spent = int(attempts or 0)
-    if spent >= MAX_ATTEMPTS - 1:
-        return None
+    whole-chat death is final, and any other rejection backs off by the attempts already spent — but
+    never spends the LAST budgeted attempt. An unclassified outage can outlast any timer, and a row
+    the timer abandoned would be lost for good; leaving one attempt keeps it recoverable by the boot
+    sweep after a restart, which is a real recovery signal."""
     if is_flood_error(last_error):
         return flood_not_before(updated_at, last_error)
     text = str(last_error or "").strip().lower()
@@ -160,25 +163,10 @@ def retry_not_before(updated_at: Any, last_error: Any, attempts: Any) -> Optiona
         return _failed_stamp(updated_at)
     if classify_dead_error(text):
         return None
+    spent = int(attempts or 0)
+    if spent >= MAX_ATTEMPTS - 1:
+        return None
     return _failed_stamp(updated_at) + _RETRY_BACKOFF_SECONDS[min(spent, len(_RETRY_BACKOFF_SECONDS) - 1)]
-
-
-def _retry_expired(created_at: float, last_error: Any, now: float) -> bool:
-    """Bound ordinary replay age without discarding a platform's longer flood-control wait."""
-    window = STALE_AFTER_SECONDS if is_flood_error(last_error) else RETRY_WINDOW_SECONDS
-    return now - created_at > window
-
-
-def _retry_expired(created_at: float, last_error: Any, now: float) -> bool:
-    """Bound ordinary replay age without discarding a platform's longer flood-control wait."""
-    window = STALE_AFTER_SECONDS if is_flood_error(last_error) else RETRY_WINDOW_SECONDS
-    return now - created_at > window
-
-
-def _retry_expired(created_at: float, last_error: Any, now: float) -> bool:
-    """Bound ordinary replay age without discarding a platform's longer flood-control wait."""
-    window = STALE_AFTER_SECONDS if is_flood_error(last_error) else RETRY_WINDOW_SECONDS
-    return now - created_at > window
 
 
 def _scope():
@@ -252,22 +240,15 @@ def compute_obligation_id(session_key: str, message_ref: str, content: str) -> s
 def record_obligation(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
                       thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None,
                       _bind_on_conn=None) -> None:
-    """Record a final response as owed to the platform (state='pending')."""
-    now, (pid, started) = time.time(), _owner_stamp()
-    with _DB_LOCK, _transaction() as conn:
-        conn.execute(
-            """INSERT OR REPLACE INTO delivery_obligations
-               (obligation_id, session_key, platform, chat_id, thread_id,
-                content, state, attempts, created_at, updated_at,
-                owner_pid, owner_started_at, adapter_profile)
-               VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)""",
-            (obligation_id, session_key, platform, str(chat_id), str(thread_id) if thread_id else None,
-             content, now, now, pid, started, str(adapter_profile).strip() if adapter_profile else "default"))
-        if _bind_on_conn is not None:
-            _bind_on_conn(conn)
-        # Same transaction, same connection: the cron ledgers prune this way too
-        # (cron/delivery_queue._prune_terminal_unlocked, cron/executions._prune_unlocked).
-        _prune_unlocked(conn, now)
+    """Record a final response as owed to the platform (state='pending'); the store prunes old rows
+    in the same write."""
+    pid, started = _owner_stamp()
+    with _DB_LOCK, _store() as store:
+        bind_options = {} if _bind_on_conn is None else {'bind': _bind_on_conn}
+        store.coordination.record_delivery_obligation(
+            obligation_id=obligation_id, session_key=session_key, platform=platform, chat_id=chat_id,
+            thread_id=thread_id, content=content, adapter_profile=adapter_profile,
+            owner=OwnerStamp(pid=pid, started_at=started), **bind_options)
 
 
 def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
@@ -283,21 +264,14 @@ def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: s
             thread_id=thread_id, content=content, since=since, adapter_profile=adapter_profile)
 
 
-def report_dispatch_allowed(obligation_id: str) -> bool:
-    """Ordinary replies are unchanged; stopped reports must not be recovered later."""
-    from gateway.completion_report_delivery import report_dispatch_allowed_on_conn
-    with _DB_LOCK, _transaction() as conn:
-        if report_dispatch_allowed_on_conn(conn, obligation_id):
-            return True
-        conn.execute("UPDATE delivery_obligations SET state='abandoned',updated_at=?,last_error=? "
-                     "WHERE obligation_id=? AND state!='delivered'",
-                     (time.time(), 'report stopped or no longer dispatchable', obligation_id))
-        return False
-
-
 def mark_attempting(obligation_id: str) -> None:
     with _DB_LOCK, _store() as store:
         store.coordination.mark_obligation_attempting(obligation_id=obligation_id)
+
+
+def obligation_dispatch_allowed(obligation_id: str) -> bool:
+    with _DB_LOCK, _store() as store:
+        return store.coordination.obligation_dispatch_allowed(obligation_id=obligation_id)
 
 
 def mark_delivered(obligation_id: str) -> None:
@@ -324,32 +298,20 @@ def release_runtime_claim(obligation_id: str, error: str = "") -> bool:
             obligation_id=obligation_id, error=error, owner=OwnerStamp(pid=pid, started_at=started))
 
 
-def _update_state(obligation_id: str, state: str, error: str = "") -> None:
-    with _DB_LOCK, _transaction() as conn:
-        conn.execute(
-            """UPDATE delivery_obligations
-               SET state=?, updated_at=?, last_error=?
-               WHERE obligation_id=?""",
-            (state, time.time(), error[:500] if error else None, obligation_id))
-        if state == 'delivered':
-            from gateway.completion_report_delivery import confirm_reports_for_delivery_on_conn
-            confirm_reports_for_delivery_on_conn(conn, obligation_id)
-
-
-def _claimed_row(oid, session_key, platform, chat_id, thread_id, content, attempts, profile, *,
-                 needs_marker: bool, runtime: bool = False, flood: bool = False,
-                 last_error: Optional[str] = None) -> dict[str, Any]:
-    """Claimed-row dict handed back for redelivery. A marked row names its own cause: ``flood`` (a reply
-    the rate limit refused, possibly after accepting part of it) gets FLOOD_MARKER at boot or at runtime, a
-    ``runtime`` reconnect replay gets RECONNECTED_MARKER, and a boot-recovered crash keeps the runner's
-    restart marker default. ``last_error`` is the row's pre-claim error, carried so a runtime claim that is
-    released unsent goes back to ``failed`` with the same error and keeps its retry eligibility."""
-    marker = FLOOD_MARKER if flood else (RECONNECTED_MARKER if runtime else None)
-    return {"obligation_id": oid, "session_key": session_key, "platform": platform, "chat_id": chat_id,
-            "thread_id": thread_id, "content": content, "needs_marker": needs_marker,
-            **({"marker": marker} if needs_marker and marker else {}), "profile": profile,
-            **({"runtime_recovery": True} if runtime else {}),
-            **({"last_error": last_error} if last_error else {}), "attempts": attempts + 1}
+def _claimed_dict(row: ClaimedObligation) -> dict[str, Any]:
+    """Claimed-row dict handed back for redelivery. A marked row names its own cause: a flood row gets
+    FLOOD_MARKER, a runtime reconnect replay RECONNECTED_MARKER, and a boot-recovered crash keeps the
+    runner's restart marker default (no ``marker`` key). ``last_error`` is the row's pre-claim error,
+    carried so a runtime claim that is released unsent goes back to ``failed`` with the same error and
+    keeps its retry eligibility. An adopted flood row carries ``adopted`` and its ``not_before``."""
+    head = {"obligation_id": row.obligation_id, "session_key": row.session_key, "platform": row.platform,
+            "chat_id": row.chat_id, "thread_id": row.thread_id, "content": row.content}
+    if row.adopted:
+        return {**head, "profile": row.profile, "attempts": row.attempts, "adopted": True,
+                "not_before": row.not_before}
+    return {**head, "needs_marker": row.needs_marker, **({"marker": row.marker} if row.marker else {}),
+            "profile": row.profile, **({"runtime_recovery": True} if row.runtime_recovery else {}),
+            **({"last_error": row.last_error} if row.last_error else {}), "attempts": row.attempts}
 
 
 def sweep_recoverable(now: Optional[float] = None, *, deliverable_platforms: Optional[set] = None,
@@ -400,50 +362,17 @@ def sweep_failed_for_runtime(platform: str, now: Optional[float] = None, *,
     now, (pid, started) = now if now is not None else time.time(), _owner_stamp()
     if started is None:  # PID alone cannot distinguish this process from a stale row left after PID
         return []        # reuse; runtime replay is optional, so fail closed (startup recovery remains).
-    expected_profile = "default" if not profile or profile == "default" else str(profile)
-    claimed: list[dict[str, Any]] = []
-    with _DB_LOCK, _transaction() as conn:
-        rows = conn.execute(
-            """SELECT obligation_id, session_key, platform, chat_id, thread_id,
-                      content, attempts, created_at, owner_pid,
-                      owner_started_at, last_error, adapter_profile, updated_at
-               FROM delivery_obligations
-               WHERE state='failed' AND platform=?""", (platform,)).fetchall()
-        for (oid, session_key, row_platform, chat_id, thread_id, content, attempts, created_at,
-             owner_pid, owner_started_at, last_error, adapter_profile, updated_at) in rows:
-            # Exact process-start matching prevents PID reuse from stealing work.
-            if adapter_profile != expected_profile or owner_pid != pid or owner_started_at != started:
-                continue
-            if classify_dead_error(last_error):
-                continue
-            owner_guard = (now, oid, owner_pid, owner_started_at)
-            if attempts >= MAX_ATTEMPTS or (now - created_at) > STALE_AFTER_SECONDS:  # exhausted -> abandoned
-                conn.execute(
-                    """UPDATE delivery_obligations
-                       SET state='abandoned', updated_at=?
-                       WHERE obligation_id=? AND state='failed'
-                         AND owner_pid IS ? AND owner_started_at IS ?""", owner_guard)
-                continue
-            due = retry_not_before(updated_at, last_error, attempts)
-            if due is None or _retry_expired(created_at, last_error, now):
-                continue
-            if now < due:
-                continue  # the platform's wait or the backoff has not passed; the timer comes back for it
-            # The claim clears the stale error: this is a fresh attempt, and if it is interrupted the next
-            # boot must see 'attempting' with no proof of non-delivery, hence the marker.
-            cursor = conn.execute(
-                """UPDATE delivery_obligations
-                   SET state='attempting', attempts=attempts+1, updated_at=?, last_error=NULL
-                   WHERE obligation_id=? AND state='failed'
-                     AND owner_pid IS ? AND owner_started_at IS ?""", owner_guard)
-            if cursor.rowcount:
-                # The failed send's ack may have been lost (reconnect) or its earlier chunks accepted
-                # (flood): every runtime redelivery carries a marker. The pre-claim error rides along so a
-                # claim released unsent keeps its flood retry eligibility.
-                claimed.append(_claimed_row(oid, session_key, row_platform, chat_id, thread_id, content,
-                                            attempts, adapter_profile, needs_marker=True, runtime=True,
-                                            flood=is_flood_error(last_error), last_error=last_error))
-    return claimed
+    owner = OwnerStamp(pid=pid, started_at=started)
+    with _DB_LOCK, _store() as store:
+        # Deadlines are computed between the candidate read and the claim, which takes a row only while
+        # it is as the read saw it; a row with no deadline is left alone.
+        due = [RetryDue(obligation_id=row.obligation_id, updated_at=row.updated_at, last_error=row.last_error,
+                        attempts=row.attempts, not_before=not_before)
+               for row in store.coordination.list_runtime_retry_candidates(platform, profile=profile, owner=owner)
+               if (not_before := retry_not_before(row.updated_at, row.last_error, row.attempts)) is not None]
+        claimed = store.coordination.sweep_failed_obligations_for_runtime(
+            platform, now=now, profile=profile, owner=owner, due=due)
+    return [_claimed_dict(row) for row in claimed]
 
 
 def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:
@@ -462,8 +391,9 @@ def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:
         # reconnect sweep; a timer would claim and release them every tick until the adapter is back.
         if is_reconnect_only(row.last_error):
             continue
-        due = retry_not_before(updated_at, last_error, attempts)
-        if due is None or attempts >= MAX_ATTEMPTS or _retry_expired(created_at, last_error, now):
+        due = retry_not_before(row.updated_at, row.last_error, row.attempts)
+        window = STALE_AFTER_SECONDS if is_flood_error(row.last_error) else OBLIGATION_RUNTIME_RETRY_SECONDS
+        if due is None or row.attempts >= MAX_ATTEMPTS or (now - row.created_at) > window:
             continue
         key = (row.platform, row.adapter_profile or "default")
         if key not in earliest or due < earliest[key]:

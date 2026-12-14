@@ -101,7 +101,7 @@ def test_inline_windows_path_spellings_keep_lock_and_read_boundaries(
     locked_home, spelling, operation
 ):
     """Inspect code only; never execute a proposed locked write or fake the host OS."""
-    from tools.skill_lock import _code_refusal, locked_skill_dirs, _record_path
+    from tools.skill_lock import _code_refusal, _guard_state, _record_path
 
     name = "free-skill" if operation == "write_free" else "locked-skill"
     path = locked_home / "skills" / "ops" / name / "SKILL.md"
@@ -118,6 +118,8 @@ def test_inline_windows_path_spellings_keep_lock_and_read_boundaries(
     mode = "r" if operation == "read_locked" else "w"
     code = f"open({value!r}, {mode!r}).{'read()' if mode == 'r' else 'write(chr(120))'}"
     original = path.read_bytes()
-    reason = _code_refusal(code, locked_skill_dirs(), _record_path(), str(locked_home))
+    locked, unreadable = _guard_state()
+    assert unreadable is None
+    reason = _code_refusal(code, locked, _record_path(), str(locked_home))
     assert (reason is not None) is (operation == "write_locked"), reason
     assert path.read_bytes() == original

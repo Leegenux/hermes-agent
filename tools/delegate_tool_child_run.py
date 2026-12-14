@@ -1041,7 +1041,8 @@ class _ChildRun:
                         from tools.delegate_tool_messages import (
                             finish_message_run, mark_message_delivered_if_recorded, run_outcome,
                         )
-                        db_path = getattr(getattr(child, "_session_db", None), "db_path", None)
+                        from tools.delegate_tool_collab import db_path_for
+                        db_path = db_path_for(child, fallback=False)
                         delivered = mark_message_delivered_if_recorded(
                             str(_msg_meta["message_id"]), getattr(child, "_session_db", None),
                             [getattr(child, "session_id", None), _initial_sid], db_path=db_path,

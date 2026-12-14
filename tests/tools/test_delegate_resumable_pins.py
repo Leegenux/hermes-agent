@@ -23,6 +23,14 @@ from tests.waiting import wait_until
 _DEAD_PID = 2 ** 22 + 7
 
 
+def _store_path(parent):
+    from tools.delegate_tool_collab import db_path_for
+
+    path = db_path_for(parent, fallback=False)
+    assert path is not None
+    return path
+
+
 def _repo(path):
     path.mkdir()
     _git("init", "-q", "-b", "main", cwd=path)

@@ -67,7 +67,7 @@ def run_skill_commit(monkeypatch, *, damage=None, authority=True, new_link=False
             from tools import skill_usage
             skill_usage.set_locked('capacity-example', True)
         elif damage == 'source':
-            (root / 'assets/raw.bin').write_bytes(b'CONCURRENT ASSET REVISION')
+            (root / 'assets/raw.fixture').write_bytes(b'CONCURRENT ASSET REVISION')
         elif damage == 'draft':
             draft_id = next(iter(scope.records))
             def changed(sub, pid):
@@ -139,7 +139,7 @@ def test_native_worker_installs_exact_reviewed_instruction_package(monkeypatch, 
     root, before, after, scope, stages, result = run_skill_commit(monkeypatch, new_link=new_link)
     assert after['SKILL.md'] != before['SKILL.md']
     assert len(after['SKILL.md'].decode()) < 6000
-    assert after['assets/raw.bin'] == before['assets/raw.bin']
+    assert after['assets/raw.fixture'] == before['assets/raw.fixture']
     assert after['scripts/must-not-run.py'] == before['scripts/must-not-run.py']
     assert (root / 'scripts/empty').is_dir()
     if new_link:
@@ -165,7 +165,7 @@ def test_changed_native_gate_or_evidence_refuses_before_any_live_write(monkeypat
 
 def test_full_package_asset_change_rejects_stale_proposal_without_overwrite(monkeypatch):
     _, before, after, scope, _, _ = run_skill_commit(monkeypatch, damage='source')
-    assert after['assets/raw.bin'] == b'CONCURRENT ASSET REVISION'
+    assert after['assets/raw.fixture'] == b'CONCURRENT ASSET REVISION'
     assert before['SKILL.md'] == after['SKILL.md']
     assert not scope.commit_results and scope.commit_errors
 

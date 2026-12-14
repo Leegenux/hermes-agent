@@ -52,7 +52,7 @@ def test_enabled_native_history_capture_failure_refuses_capacity_install(monkeyp
         if failure == 'incomplete':
             return [i for i in items if Path(i['path']).name != 'SKILL.md']
         if failure == 'incomplete-asset':
-            return [i for i in items if Path(i['path']).name != 'raw.bin']
+            return [i for i in items if Path(i['path']).name != 'raw.fixture']
         for item in items:
             if Path(item['path']).name == 'SKILL.md':
                 (ledger.blobs_dir() / item['sha256']).write_bytes(b'CORRUPTED ORIGINAL BLOB')

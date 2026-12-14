@@ -26,7 +26,7 @@ def stage_skill_fixture(monkeypatch, *, alteration=None, read_source=True,
     main = HEADER + '# Rules\nKeep safety and owner.\n' + 'x' * 10000
     raws = {'SKILL.md': main.encode(), CHILD: b'Keep the threshold = 7.\n',
             'scripts/must-not-run.py': b'raise RuntimeError("BUSINESS MUST NEVER RUN")\n',
-            'assets/raw.bin': bytes(range(256))}
+            'assets/raw.fixture': bytes(range(256))}
     if raw_layout:
         raws['SKILL.md'] = b'\xef\xbb\xbf' + raws['SKILL.md'].replace(b'\n', b'\r\n')
     for name, raw in raws.items():
@@ -92,7 +92,7 @@ def stage_skill_fixture(monkeypatch, *, alteration=None, read_source=True,
         from tools import skill_manager_batch
         copier = skill_manager_batch.shutil.copytree
         def incomplete_copy(source, destination, *args, **kwargs):
-            kwargs['ignore'] = skill_manager_batch.shutil.ignore_patterns('raw.bin')
+            kwargs['ignore'] = skill_manager_batch.shutil.ignore_patterns('raw.fixture')
             return copier(source, destination, *args, **kwargs)
         monkeypatch.setattr(skill_manager_batch.shutil, 'copytree', incomplete_copy)
     before = {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob('*') if p.is_file()}
@@ -221,12 +221,12 @@ def test_tampered_skill_draft_never_creates_offline_restore(monkeypatch, tmp_pat
     drafts = importlib.import_module('agent.background_review_capacity_skill_drafts')
     record = copy.deepcopy(wa.get_pending('skills', reply['pending_id']))
     if damage == 'metadata':
-        record['metadata']['capacity']['source_manifest'].pop('assets/raw.bin')
+        record['metadata']['capacity']['source_manifest'].pop('assets/raw.fixture')
     elif damage == 'payload':
         record['payload']['operations'][0]['content'] = 'not reviewed'
     else:
         cap = record['metadata']['capacity']
-        (get_hermes_home() / cap['snapshot_relative'] / 'assets/raw.bin').write_bytes(b'damaged')
+        (get_hermes_home() / cap['snapshot_relative'] / 'assets/raw.fixture').write_bytes(b'damaged')
     destination = tmp_path / 'must-not-exist'
     with pytest.raises(ValueError):
         drafts.restore_skill_capacity_backup(record, destination,

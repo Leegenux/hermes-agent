@@ -1,20 +1,24 @@
 import pytest
-from hermes_state import SessionDB
 import hermes_state_runtime as rt
 from hermes_state_report_obligations import create_report
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
 
 
 @pytest.mark.parametrize('owner_matches',[True,False])
 def test_native_absolute_owner_must_match_database_home(tmp_path,owner_matches):
-    with SessionDB(db_path=tmp_path/'state.db') as db:
-        db.create_session('s',source='test');epoch=rt.begin_runtime_epoch(db,instance_id='owner')
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        seed_session(store, 's', 'test')
+        epoch = store.runtime.begin_epoch(instance_id='owner')
         identity='["async_delegation","owner-test",""]'
-        rt.admit_session_input(db,epoch=epoch,principal_id='automation:route',session_id='s',request_id=identity,
+        store.admissions.admit(epoch=epoch,principal_id='automation:route',session_id='s',request_id=identity,
             payload={'text':'saved','native_text_v1':{'route':'route','source':{'profile':None},
                 'automation':{'owner':'s','identity':identity}}})
-        row=rt.claim_session_input(db,epoch=epoch,session_id='s')
+        row=store.admissions.claim(epoch=epoch,session_id='s')
+        db=raw_holder(store)
         owner=str(tmp_path if owner_matches else tmp_path/'other')
-        kwargs=dict(epoch=epoch,profile_id=owner,admission_id=row['admission_id'],identity=identity,generation=row['generation'],revision=0)
+        kwargs=dict(epoch=epoch,profile_id=owner,admission_id=row.admission_id,identity=identity,generation=row.generation,revision=0)
         if owner_matches:
             assert create_report(db,**kwargs)['profile_id']==owner
         else:

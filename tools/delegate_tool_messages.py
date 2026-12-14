@@ -70,7 +70,8 @@ def _profile_key(value: Any) -> Optional[str]:
         return None
     candidate = getattr(value, "_delegate_profile_key", None)
     if not isinstance(candidate, (str, Path)) or not str(candidate):
-        candidate = getattr(getattr(value, "_session_db", None), "db_path", None)
+        from tools.delegate_tool_collab import db_path_for
+        candidate = db_path_for(value, fallback=False)
     if isinstance(candidate, (str, Path)) and str(candidate):
         return _normalize_path(candidate)
     return None
@@ -247,6 +248,10 @@ def mark_message_delivered_if_recorded(message_id: str, db: Any, session_ids: An
     mid = str(message_id or "")
     if not mid or db is None:
         return False
+    from persistence_assembly import Persistence, store_location
+
+    if isinstance(db, Persistence) and not db_path:
+        db_path = store_location(db.scope)
     marker = f"[agent message {mid}]"
     if isinstance(session_ids, str):
         session_ids = [session_ids]
@@ -256,7 +261,12 @@ def mark_message_delivered_if_recorded(message_id: str, db: Any, session_ids: An
             continue
         seen.add(sid)
         try:
-            rows = db.get_messages_as_conversation(sid)
+            if isinstance(db, Persistence):
+                from persistence.conversation.messages import ConversationRequest
+                rows = [message.as_openai_message() for message in
+                        db.messages.read_conversation(sid, ConversationRequest())]
+            else:
+                rows = db.get_messages_as_conversation(sid)
         except Exception:
             logger.debug("message delivery transcript lookup failed for %s", sid, exc_info=True)
             continue

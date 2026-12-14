@@ -1,6 +1,8 @@
 """Deterministic recovery coalescing and stale-transport regressions for PR #123929."""
 
 import asyncio
+import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -13,6 +15,7 @@ from gateway.config import Platform
 from gateway.platforms.base import SendResult
 from gateway.run import GatewayRunner
 from hermes_constants import get_hermes_home
+from persistence_assembly import profile_scope
 
 
 class _ManualDebounce:
@@ -141,7 +144,9 @@ async def test_failed_finalized_resolves_current_row_adapter_and_rejects_stale_i
     recovery_runner, tmp_path, monkeypatch
 ):
     runner, clock = recovery_runner
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
+    scope = profile_scope(home=tmp_path)
+    db_path = tmp_path / "state.db"
+    monkeypatch.setattr(dl, "_scope", lambda: scope)
     profile_home = tmp_path / "reviewer"
     profile_home.mkdir()
     monkeypatch.setattr(runner, "_routed_profile_home", lambda profile: profile_home)
@@ -182,7 +187,7 @@ async def test_failed_finalized_resolves_current_row_adapter_and_rejects_stale_i
         await asyncio.gather(sending, return_exceptions=True)
 
     notify.assert_called_once_with(replacement, reason="failed-finalized")
-    with dl._connect() as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute(
             "SELECT state, last_error FROM delivery_obligations WHERE obligation_id='late-failure'"
         ).fetchone() == ("failed", "send_path_degraded")
@@ -203,7 +208,7 @@ async def test_failed_finalized_resolves_current_row_adapter_and_rejects_stale_i
     assert replacement.send.await_args.kwargs["chat_id"] == "123"
     assert replacement.send.await_args.kwargs["metadata"] == {"thread_id": "77"}
     default.send.assert_not_awaited()
-    with dl._connect() as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute(
             "SELECT state FROM delivery_obligations WHERE obligation_id='late-failure'"
         ).fetchone() == ("delivered",)

@@ -148,6 +148,24 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         with self._store.holder()._read_ctx_with_timeout(LEDGER_PATIENCE_S) as conn:
             return read(conn)
 
+    def collaboration_transaction(self, operation, *, write: bool):
+        """Run a local collaboration operation on the profile's managed SQLite store."""
+        with translated():
+            return self._ledger_write(operation) if write else self._ledger_read(operation)
+
+    def cancel_completion_reports(self, *, epoch: int, profile_id: str, session_id: str, control_id: str):
+        from hermes_state_report_obligations import cancel_reports_on_conn
+
+        with translated():
+            return self._ledger_write(lambda conn: cancel_reports_on_conn(
+                conn, epoch=epoch, profile_id=profile_id, session_id=session_id,
+                control_id=control_id, _return_details=True))
+
+    def write_completion_reports(self, operation):
+        """Apply a local completion-report mutation through the store's writer."""
+        with translated():
+            return self._ledger_write(operation)
+
     def _ledger_setup(self, step) -> None:
         """``step(conn)`` (a ledger's table step) once per writer connection of the store, outside any transaction,
         waiting out lock contention for the ledgers' lock wait. A writer reopened on a file restored in place runs it

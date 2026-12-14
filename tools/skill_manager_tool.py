@@ -51,10 +51,14 @@ def _guard_agent_created_enabled() -> bool:
         return False
 
 
-def _security_scan_skill(skill_dir: Path, *, fail_closed: bool = False) -> Optional[str]:
-    """Post-write scan (opt-in); error string if blocked, else None. An "ask" verdict
-    (dangerous findings) is surfaced as an error so the agent can retry without them."""
-    if not _guard_agent_created_enabled():
+def _scan_required() -> bool:
+    return _guard_agent_created_enabled() or _background_origin()
+
+
+def _security_scan_skill(skill_dir: Path, baseline: Optional[Counter] = None,
+                         files: Optional[list[Path]] = None, *, fail_closed: bool = False) -> Optional[str]:
+    """Scan staged changes and block new findings or an unavailable required scanner."""
+    if not (fail_closed or _scan_required()):
         return None
     try:
         result = scan_skill(skill_dir, source="agent-created", files=files)
@@ -67,8 +71,7 @@ def _security_scan_skill(skill_dir: Path, *, fail_closed: bool = False) -> Optio
             return f"Security scan blocked this skill ({reason}):\n{format_scan_report(result)}"
     except Exception as e:  # a required scan that cannot finish must not allow the write
         logger.warning("Security scan failed for %s: %s", skill_dir, e, exc_info=True)
-        if fail_closed:
-            return "Configured skill security scanner unavailable; capacity installation refused."
+        return f"Security scan could not complete, so this skill was blocked: {e}"
     return None
 
 
@@ -716,11 +719,12 @@ def _skill_manage_from(payload: dict[str, Any], **extra) -> str:
         **{k: payload.get(k) for k in _FLAT_OP_KEYS}, **extra)
 
 
-def apply_skill_pending(payload: dict[str, Any]) -> str:
+def apply_skill_pending(payload: dict[str, Any], origin: str = "foreground") -> str:
     """Replay a staged skill write, bypassing the gate (the /skills approve handler)."""
     if payload.get('_native_capacity_draft'):
         return json.dumps({'success': False, 'error':
                            'Unreviewed capacity draft cannot use ordinary skill approval.'})
+    from tools.skill_provenance import BACKGROUND_REVIEW
     token = _skill_gate_bypass.set(True)
     bg_token = _replaying_background_write.set(origin == BACKGROUND_REVIEW)
     try:

@@ -15,6 +15,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from hermes_state import SessionDB
+from tools.delegate_tool_collab import db_path_for
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.waiting import wait_until
 from tools.process_registry import process_registry
 
@@ -34,7 +36,7 @@ def _parent(session_id="parent-sess", db=None, profile_key=None):
     parent.valid_tool_names = {"delegate_task", "agent_message", "list_agents"}
     parent._session_db = db if db is not None else SessionDB()
     parent._session_db.create_session(session_id, "cli")
-    parent._delegate_profile_key = profile_key or str(parent._session_db.db_path)
+    parent._delegate_profile_key = profile_key or db_path_for(parent)
     parent._active_children, parent._active_children_lock = [], threading.Lock()
     parent._print_fn = parent.tool_progress_callback = parent.thinking_callback = None
     return parent
@@ -125,10 +127,10 @@ class _ScriptedChild:
             try:
                 if self.before_persist is not None:
                     self.before_persist(child, user_message)
-                db.create_session(child.session_id, "subagent", parent_session_id=kw.get("parent_session_id"))
-                db.append_message(child.session_id, "user", user_message)
+                seed_session(db, child.session_id, "subagent", parent_session_id=kw.get("parent_session_id"))
+                seed_messages(db, child.session_id, {"role": "user", "content": user_message})
                 reply = self.script(child, user_message) or "done"
-                db.append_message(child.session_id, "assistant", reply)
+                seed_messages(db, child.session_id, {"role": "assistant", "content": reply})
                 return {"final_response": reply, "completed": True, "api_calls": 1}
             finally:
                 self.finished.set()
@@ -153,14 +155,14 @@ def _live_child(root, sid, *, profile_key=None, accepting=True, interrupted=Fals
         agent = SimpleNamespace(
             session_id=f"{sid}-sess", _subagent_id=sid,
             _delegate_root_session_id=root.session_id,
-            _delegate_profile_key=profile_key or str(root._session_db.db_path),
+            _delegate_profile_key=profile_key or db_path_for(root),
             status="running", _interrupt_requested=interrupted,
             _delegate_inbox=[], _delegate_inbox_lock=threading.Lock(),
         )
     else:
         agent._subagent_id = sid
         agent._delegate_root_session_id = root.session_id
-        agent._delegate_profile_key = profile_key or str(root._session_db.db_path)
+        agent._delegate_profile_key = profile_key or db_path_for(root)
         agent.status = "running"
         agent._interrupt_requested = interrupted
     if getattr(agent, "_delegate_parent_ref", None) is None or not callable(getattr(agent, "_delegate_parent_ref", None)):
@@ -189,7 +191,7 @@ def test_two_siblings_exchange_a_message_without_parent_relay():
         inject_inbox_messages(child, messages)
         for m in messages:
             if m.get("display_kind") == "agent_message":
-                child._script_db.append_message(child.session_id, "user", m["content"])
+                seed_messages(child._script_db, child.session_id, {"role": "user", "content": m["content"]})
         seen["messages"] = messages
         return "B got it"
 
@@ -228,7 +230,7 @@ def _real_agent(tmp_path, monkeypatch):
 
     invalidate_check_fn_cache()
     _clear_tool_defs_cache()
-    return AIAgent(session_db=SessionDB(db_path=tmp_path / "proof.db"),
+    return AIAgent(session_db=SessionDB(db_path=tmp_path / "state.db"),
                    model="test-model", provider="openai-compat", api_key="test",
                    base_url="http://127.0.0.1:1/v1", max_iterations=4,
                    quiet_mode=True, skip_context_files=True, skip_memory=True)
@@ -247,7 +249,7 @@ def test_siblings_can_exchange_a_two_way_message_without_parent_relay():
         inject_inbox_messages(child, messages)
         for m in messages:
             if m.get("display_kind") == "agent_message":
-                child._script_db.append_message(child.session_id, "user", m["content"])
+                seed_messages(child._script_db, child.session_id, {"role": "user", "content": m["content"]})
         reply = json.loads(agent_message(target=a_sid_holder["sid"], message="reply from B",
                                          message_id="msg-b-reply", parent_agent=child))
         a_reply["send"] = reply
@@ -270,7 +272,7 @@ def test_siblings_can_exchange_a_two_way_message_without_parent_relay():
         inject_inbox_messages(child, messages)
         for m in messages:
             if m.get("display_kind") == "agent_message":
-                child._script_db.append_message(child.session_id, "user", m["content"])
+                seed_messages(child._script_db, child.session_id, {"role": "user", "content": m["content"]})
         a_reply["messages"] = messages
         return "A got the reply"
 
@@ -447,12 +449,12 @@ def test_cancelled_and_closed_targets_are_rejected_explicitly():
         _recent_subagents["sa-0-stopping"] = {
             "goal": "g", "state": "stopping", "owner_agent_session_id": root.session_id,
             "root_session_id": root.session_id, "subagent_id": "sa-0-stopping",
-            "profile_key": str(root._session_db.db_path),
+            "profile_key": db_path_for(root),
         }
         _recent_subagents["sa-0-noresume"] = {
             "goal": "g", "state": "resumable", "owner_agent_session_id": root.session_id,
             "root_session_id": root.session_id, "subagent_id": "sa-0-noresume",
-            "profile_key": str(root._session_db.db_path),
+            "profile_key": db_path_for(root),
         }
 
     cancelled = json.loads(agent_message(target="sa-0-cancelled", message="x", parent_agent=sender))
@@ -506,10 +508,10 @@ def test_stopped_sibling_receives_the_message_through_true_continuation():
         # so wait for the durable ``delivered_at`` itself; no row, no delivery.
         from tools.delegate_tool_collab import get_message
         wait_until(
-            lambda: (get_message(str(root._session_db.db_path), "msg-cold-stop-1") or {}).get("delivered_at"),
+            lambda: (get_message(db_path_for(root), "msg-cold-stop-1") or {}).get("delivered_at"),
             what="continued B delivery")
     assert sent["state"] == "accepted", sent
-    delivered_row = get_message(str(root._session_db.db_path), "msg-cold-stop-1")
+    delivered_row = get_message(db_path_for(root), "msg-cold-stop-1")
     assert delivered_row["delivered_at"] is not None, delivered_row
     assert message_status("msg-cold-stop-1")["state"] in ("delivered", "processed")
     stored = root._session_db.get_messages_as_conversation(b_sess)

@@ -55,7 +55,7 @@ def session_store():
 
 def create_titled_session(title):
     """``chat -c <title> --create-if-missing``: the row and user-provenance title, written here."""
-    from hermes_state_ids import new_session_id
+    from session_rules.session_ids import new_session_id
     store = session_store()
     session_id = store.create_session(new_session_id(datetime.now()), "cli")
     store.set_session_title(session_id, title)

@@ -3,6 +3,8 @@
 Uses fake transports and an isolated SQLite file; never sends real messages.
 """
 import asyncio
+import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,6 +13,7 @@ import pytest
 from gateway import delivery_ledger as dl
 from gateway.config import Platform
 from gateway.platforms.base import BasePlatformAdapter, SendResult
+from persistence_assembly import profile_scope
 from tests.gateway.test_send_path_recovery import _adapter, recovery_runner
 
 
@@ -19,7 +22,8 @@ async def test_original_final_failure_lands_after_empty_recovery_sweep(
     recovery_runner, tmp_path, monkeypatch
 ):
     runner, clock = recovery_runner
-    monkeypatch.setattr(dl, "_db_path", lambda: tmp_path / "state.db")
+    scope = profile_scope(home=tmp_path)
+    monkeypatch.setattr(dl, "_scope", lambda: scope)
     home = tmp_path / "reviewer"
     home.mkdir()
     monkeypatch.setattr(runner, "_routed_profile_home", lambda profile: home)
@@ -60,7 +64,7 @@ async def test_original_final_failure_lands_after_empty_recovery_sweep(
     adapter.send.assert_awaited_once()
     default.send.assert_not_awaited()
     assert adapter.send.await_args.kwargs["metadata"] == {"thread_id": "57"}
-    with dl._connect() as conn:
+    with closing(sqlite3.connect(tmp_path / "state.db")) as conn:
         assert conn.execute(
             "SELECT state,attempts FROM delivery_obligations WHERE obligation_id='final-lands-late'"
         ).fetchone() == ("delivered", 1)

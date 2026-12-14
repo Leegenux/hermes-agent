@@ -121,7 +121,7 @@ def test_recoverable_sweep_abandons_exhausted_and_filters_targets(backend, scope
 def test_recoverable_sweep_abandons_spent_budgets(backend, scope_a, clock):
     coord = backend.open(scope_a).coordination
     record(coord, "o-spent")
-    for _ in range(3):
+    for _ in range(20):
         coord.mark_obligation_failed(obligation_id="o-spent", error="boom")
         (claimed,) = coord.sweep_recoverable_obligations(owner=OLD, dead_owners=frozenset({RecordedOwner(11, 111)}))
         assert claimed.obligation_id == "o-spent"

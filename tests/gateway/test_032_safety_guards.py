@@ -2,7 +2,7 @@ import hashlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import pytest
-from tests.gateway.test_completion_report_delivery import prepared
+from tests.gateway.test_completion_report_delivery import prepared, record_bound_report
 from gateway import delivery_ledger as ledger
 from gateway.platforms.event import MessageEvent
 from gateway.platforms.base import SendResult
@@ -78,7 +78,7 @@ async def test_stop_during_send_ack_does_not_confirm(prepared,monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('flag',['failed','interrupted'])
 async def test_failed_real_execute_admission_filters_raw(tmp_path,monkeypatch,flag):
-    from gateway.session_authority import SessionAuthority,LiveSession
+    from gateway.session_authority import SessionAuthority,LiveSession,admission_row
     from gateway.session_contract import SessionRef
     from gateway.session_ingress import execute_admission
     from gateway.session_results import execution_result
@@ -86,20 +86,20 @@ async def test_failed_real_execute_admission_filters_raw(tmp_path,monkeypatch,fl
     import gateway.session_automation as automation
     import gateway.session_policy as policy
     import gateway.session_managed_worker as managed
-    import hermes_state_runtime as rt
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
     adapter=DiscordAdapter(PlatformConfig(enabled=True,token='fixture',typing_indicator=False))
     source=adapter.build_source(chat_id='42',chat_type='dm',user_id='42')
     ident='["async_delegation","task-031",""]'; raw='RAW_UNTRUSTED MEDIA:payload'
-    with SessionDB(db_path=tmp_path/'real.db') as db:
-        db.create_session('s',source='test'); epoch=rt.begin_runtime_epoch(db,instance_id='owner')
-        rt.admit_session_input(db,epoch=epoch,principal_id='automation:route',session_id='s',request_id=ident,payload={'text':'done','local_automation_v1':{'identity':ident,'owner':'s','route':'route'}})
-        row=rt.claim_session_input(db,epoch=epoch,session_id='s')
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        seed_session(store,'s','test'); epoch=store.runtime.begin_epoch(instance_id='owner')
+        store.admissions.admit(epoch=epoch,principal_id='automation:route',session_id='s',request_id=ident,payload={'text':'done','local_automation_v1':{'identity':ident,'owner':'s','route':'route'}})
+        row=admission_row(store.admissions.claim(epoch=epoch,session_id='s'))
         async def handle(event):
             execution_result.get()['result']={'final_response':raw,'messages':[],flag:True}
             return raw
         runner=SimpleNamespace(_draining=False,config=SimpleNamespace(multiplex_profiles=False),_handle_message=handle,_adapter_for_source=lambda s: adapter)
-        authority=SessionAuthority(runner,profile_id='default',instance_id='owner',db=db,epoch=epoch)
+        authority=SessionAuthority(runner,profile_id='default',instance_id='owner',persistence=store,epoch=epoch)
         authority.sessions['s']=LiveSession(source,'route')
         monkeypatch.setattr(notes,'note_if_unviewed',AsyncMock(return_value=None))
         monkeypatch.setattr(policy,'policy_for_source',lambda *a:None)
@@ -114,7 +114,7 @@ async def test_failed_real_execute_admission_filters_raw(tmp_path,monkeypatch,fl
 def test_ack_transaction_rolls_back_both(prepared,monkeypatch):
     import gateway.completion_report_delivery as delivery
     db,epoch,row,report=prepared
-    delivery.bind_report_delivery(db,epoch=epoch,admission_id=row['admission_id'],report_ids=[report['report_id']],obligation_id='oid',response='report')
+    record_bound_report(db,epoch,row,report)
     original=delivery._save
     def fail(conn,key,value):
         original(conn,key,value)

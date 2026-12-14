@@ -20,8 +20,17 @@ from agent.file_safety import HOME_CREDENTIAL_DIRS
 from hermes_cli.archive_safe import archive_root_dirs, make_targz, normalize_archive_parts, safe_extract_targz
 from hermes_cli import config_backend as _config_backend
 from hermes_cli.profiles_config import _migrate_profile_config_if_outdated
-from hermes_cli.home_data_layout import PM_RUNTIME_ROOT_DIRS, SECRET_CACHE_STORES
-from hermes_cli.profiles_remove import _rmtree_make_writable, _rmtree_with_retry, gateway_stop_notice, wait_profile_unowned
+from hermes_cli.home_data_layout import (
+    CREDENTIAL_STORE_DIRS,
+    HOME_ENV_FILES,
+    PM_RUNTIME_ROOT_DIRS,
+    SECRET_CACHE_STORES,
+    provider_plugin_snapshot_dir,
+)
+from hermes_cli.profiles_remove import (
+    _rmtree_make_writable, _rmtree_with_retry, delete_failed_error, delete_incomplete_message,
+    gateway_stop_notice, record_delete_finished, wait_profile_unowned,
+)
 from hermes_cli.profiles_export_scrub import (
     GATEWAY_CONNECTION_STORE_RE as _GATEWAY_CONNECTION_STORE_RE, GATEWAY_CONNECTION_STORES as _GATEWAY_CONNECTION_STORES,
     scrub_export_secrets as _scrub_export_secrets)

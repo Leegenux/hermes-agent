@@ -428,10 +428,14 @@ async def test_restart_wait_never_interrupts_a_delegation_at_the_cap(monkeypatch
     warned = asyncio.Event()
     monkeypatch.setattr("gateway.restart_when_idle.logger.warning",
                         lambda msg, *args: warned.set() if "NOT interrupted" in msg and "d1" in str(args) else None)
-    waiting = asyncio.ensure_future(runner._await_active_work_before_restart())
-    await asyncio.wait_for(warned.wait(), timeout=5.0)  # the cap elapsed and only warned
-    assert not waiting.done()
-    waiting.cancel()
+    assert runner.request_restart(via_service=True)
+    waiting = runner._restart_task
+    try:
+        await asyncio.wait_for(warned.wait(), timeout=5.0)  # the cap elapsed and only warned
+        assert not waiting.done()
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
 
 
 @pytest.mark.asyncio

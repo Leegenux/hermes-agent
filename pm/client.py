@@ -224,7 +224,7 @@ def sync_venv(extras=None, *, explicit=False, plugins: PluginInput | None = None
               project_root: Path | None = None, evict_incompatible_plugins: bool = False,
               automatic: list[str] | None = None, carried: list[str] | None = None,
               rebuild_source: bool = False) -> None:
-    from pm.environments import running_from_selected_environment
+    from pm.environments import refuse_dependency_change, running_from_selected_environment
 
     refuse_dependency_change()
     if extras and not explicit and not repair and not running_from_selected_environment(

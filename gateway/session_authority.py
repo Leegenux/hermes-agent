@@ -42,6 +42,15 @@ native_write_started = ContextVar('native_write_started', default=False)
 messaging_admission = ContextVar('messaging_admission', default=None)
 
 
+def admission_row(record):
+    """Return the public admission row mapping for a persistence record."""
+    if record is None:
+        return None
+    row = asdict(record)
+    row.pop('queued_owner_epoch', None)
+    return row
+
+
 @dataclass(frozen=True)
 class _ArrivalEpoch:
     authority: object
@@ -600,7 +609,7 @@ class SessionAuthority:
         _arrival_epoch.set(None)  # a drain or a later independent input must not inherit it
         if ingress is not None and arrival is not None:
             if arrival.authority is not self or arrival.route != key:
-                raise RuntimeStoreError('stale_generation', field='route', detail='arrival route changed')
+                raise AuthorityRefusal('stale_generation', field='route', detail='arrival route changed')
             arrived = arrival.epoch
         else:
             arrived = self.route_epoch(key)
@@ -1036,10 +1045,16 @@ class SessionAuthority:
         # lineage root. A message admitted after the rotation registers its tree under the tip,
         # so stopping only ``sid`` would leave the current tree active and a later message could
         # resurrect work the person stopped. Close every tree in the lineage (and the tip).
+        from persistence import SessionId
+        from persistence_assembly import store_location
+
+        db_path = store_location(self.persistence.scope)
+        if db_path is None:
+            return False
         tree_ids = [sid]
-        for attr in ("get_compression_lineage", "get_compression_tip"):
+        for resolve in (self.persistence.lineage.lineage, self.persistence.lineage.tip):
             try:
-                value = getattr(self.db, attr)(sid)
+                value = resolve(SessionId(sid))
             except Exception:  # health: allow BLE001 -- the id itself is always tried
                 continue
             values = value if isinstance(value, (list, tuple)) else [value]
@@ -1050,7 +1065,7 @@ class SessionAuthority:
         try:
             from tools.delegate_tool_messages import note_user_stop
             for tree_id in tree_ids:
-                if note_user_stop(str(self.db.db_path), tree_id, reason, root_agent=root_agent):
+                if note_user_stop(str(db_path), tree_id, reason, root_agent=root_agent):
                     stopped = True
         except Exception:  # health: allow BLE001 -- the native interrupt must still proceed
             import logging
@@ -1062,7 +1077,7 @@ class SessionAuthority:
                 # Admissions are keyed by the FIFO/lane identity; try each lineage id so a
                 # compressed root's queued wake is cancelled whatever id the caller held.
                 for tree_id in tree_ids:
-                    cancel_root_wakes(str(self.db.db_path), tree_id)
+                    cancel_root_wakes(str(db_path), tree_id)
             except Exception:  # health: allow BLE001 -- the durable stop already stands
                 import logging
                 logging.getLogger(__name__).warning(
@@ -1073,7 +1088,7 @@ class SessionAuthority:
         self.authorize(actor, ref, 'session:control')
         handle = self._handle(ref)
         if handle.execution_generation != generation:
-            raise RuntimeStoreError('stale_generation')
+            raise AuthorityRefusal('stale_generation')
         from gateway.session_report_controls import fence_reports
         await fence_reports(self, ref.session_id, control_id)
 

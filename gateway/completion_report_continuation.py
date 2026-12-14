@@ -6,12 +6,12 @@ another transaction or schedules work: its row is consumed by the native FIFO.
 from copy import deepcopy
 import json
 
-from hermes_state_runtime import _admit_session_input_on_conn, RuntimeStoreError
+from hermes_state_runtime import RuntimeStoreError
 from hermes_state_report_obligations import _REPORT, _check_revision, _save
 
 
-def queue_unreported_on_conn(conn, *, epoch, row, authorize):
-    if authorize is None or row['payload'].get('completion_report_continuation_v1') is not None:
+def queue_unreported_on_conn(conn, *, row, admit):
+    if row['payload'].get('completion_report_continuation_v1') is not None:
         return []
     if not row['principal_id'].startswith('automation:'):
         return []
@@ -43,10 +43,10 @@ def queue_unreported_on_conn(conn, *, epoch, row, authorize):
         payload['completion_report_continuation_v1'] = {
             'report_id': report['report_id'], 'revision': report['revision'],
             'original_admission_id': row['admission_id']}
-        queued = _admit_session_input_on_conn(conn, epoch=epoch, principal_id=row['principal_id'],
+        queued, created = admit(principal_id=row['principal_id'],
             session_id=row['target_session_id'], request_id=report['continuation_request_id'],
-            payload=payload, _authorize_write=authorize)
-        if queued['status'] != 'queued':
+            payload=payload)
+        if not created or queued['status'] != 'queued':
             raise RuntimeStoreError('admission_conflict')
         report['state'] = 'queued'
         report['continuation_admission_id'] = queued['admission_id']

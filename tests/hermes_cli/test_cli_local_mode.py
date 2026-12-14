@@ -63,8 +63,9 @@ def test_titled_session_is_written_locally(local_flag, tmp_path):
     session_id = gateway_session_store.create_titled_session("my thread")
     store = acquire()
     try:
-        assert store.get_session_title(session_id) == "my thread"
-        assert store.get_session(session_id)["source"] == "cli"
+        session = store.get_session(session_id)
+        assert session["title"] == "my thread"
+        assert session["source"] == "cli"
     finally:
         release(store)
         release(store)  # create_titled_session's own handle

@@ -21,6 +21,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from hermes_state import SessionDB
+from tools.delegate_tool_collab import db_path_for
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.waiting import wait_until
 from tools.process_registry import process_registry
 
@@ -45,7 +47,7 @@ def _parent(session_id="root-sess", db=None, profile_key=None):
     parent.valid_tool_names = {"delegate_task", "agent_message", "list_agents"}
     parent._session_db = db if db is not None else SessionDB()
     parent._session_db.create_session(session_id, "cli")
-    parent._delegate_profile_key = profile_key or str(parent._session_db.db_path)
+    parent._delegate_profile_key = profile_key or db_path_for(parent)
     parent._active_children, parent._active_children_lock = [], threading.Lock()
     parent._print_fn = parent.tool_progress_callback = parent.thinking_callback = None
     return parent
@@ -145,14 +147,14 @@ class _ScriptedChild:
             try:
                 if self.before_persist is not None:
                     self.before_persist(child, user_message)
-                db.create_session(child.session_id, "subagent", parent_session_id=kw.get("parent_session_id"))
-                db.append_message(child.session_id, "user", user_message)
+                seed_session(db, child.session_id, "subagent", parent_session_id=kw.get("parent_session_id"))
+                seed_messages(db, child.session_id, {"role": "user", "content": user_message})
                 from tools.delegate_tool_messages import refresh_cold_message_delivery
                 refresh_cold_message_delivery(child)
                 if self.after_persist is not None:
                     self.after_persist(child, user_message)
                 reply = self.script(child, user_message) or "done"
-                db.append_message(child.session_id, "assistant", reply)
+                seed_messages(db, child.session_id, {"role": "assistant", "content": reply})
                 return {"final_response": reply, "completed": True, "api_calls": 1}
             finally:
                 self.finished.set()
@@ -177,14 +179,14 @@ def _live_child(root, sid, *, profile_key=None, accepting=True, interrupted=Fals
         agent = SimpleNamespace(
             session_id=f"{sid}-sess", _subagent_id=sid,
             _delegate_root_session_id=root.session_id,
-            _delegate_profile_key=profile_key or str(root._session_db.db_path),
+            _delegate_profile_key=profile_key or db_path_for(root),
             status="running", _interrupt_requested=interrupted,
             _delegate_inbox=[], _delegate_inbox_lock=threading.Lock(),
         )
     else:
         agent._subagent_id = sid
         agent._delegate_root_session_id = root.session_id
-        agent._delegate_profile_key = profile_key or str(root._session_db.db_path)
+        agent._delegate_profile_key = profile_key or db_path_for(root)
         agent.status = "running"
         agent._interrupt_requested = interrupted
     if not callable(getattr(agent, "_delegate_parent_ref", None)):
@@ -204,7 +206,7 @@ def _drain_inbox(child):
     count = inject_inbox_messages(child, messages)
     for row in messages:
         if row.get("display_kind") == "agent_message":
-            child._script_db.append_message(child.session_id, "user", row["content"])
+            seed_messages(child._script_db, child.session_id, {"role": "user", "content": row["content"]})
     return count
 
 
@@ -215,7 +217,7 @@ def _is_resumable(root, sid):
 
 
 def _db_path(root):
-    return str(root._session_db.db_path)
+    return db_path_for(root)
 
 
 # ── stage 3: event-driven ask/reply/continue with root evidence ─────────────

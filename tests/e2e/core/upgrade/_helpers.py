@@ -18,7 +18,6 @@ Every Hermes process these suites spawn runs:
 from __future__ import annotations
 
 import os
-import pwd
 import shutil
 import signal
 import subprocess
@@ -28,8 +27,12 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 WORKTREE = Path(__file__).resolve().parents[4]
-REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
-UID = os.getuid()
+if os.name == "posix":
+    import pwd
+
+    REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+else:
+    REAL_HOME = Path.home()
 
 
 def _home_resetting_profile_scripts() -> tuple[Path, ...]:
@@ -182,7 +185,7 @@ def sandbox_argv(argv: Sequence[str], *, writable: Iterable[Path], unshare_net: 
         w = Path(w)
         w.mkdir(parents=True, exist_ok=True)
         cmd += ["--bind", str(w), str(w)]
-    run_user = Path(f"/run/user/{UID}")
+    run_user = Path(f"/run/user/{os.getuid()}")
     if run_user.is_dir():
         cmd += ["--tmpfs", str(run_user)]
     for src, dest in ro_binds:
