@@ -118,6 +118,9 @@ def transition(tmp_path):
                  package / "source_completion.py")
     shutil.copy2(Path(update_completion.__file__).with_name("update_lock.py"),
                  package / "update_lock.py")
+    # Windows completion joins its ancestor's lock by verifying the live process.
+    shutil.copy2(Path(update_completion.__file__).with_name("_early_recovery.py"),
+                 package / "_early_recovery.py")
     shutil.copy2(Path(update_completion.__file__).with_name("update_timing.py"),
                  package / "update_timing.py")
     shutil.copy2(Path(update_completion.__file__).with_name("_startup_fast.py"), package / "_startup_fast.py")
@@ -272,6 +275,10 @@ def _run_cmd_update(monkeypatch, request, capsys):
     from hermes_cli import main, update_cmd, update_receipt
 
     monkeypatch.setenv("HERMES_HOME", request["home"])
+    # The synthetic work profile must never start a gateway on the test host.
+    from hermes_cli import update_cmd_windows
+    monkeypatch.setattr(update_cmd_windows, "_resume_paused_set",
+                        lambda token: token.update(resume_needed=False))
     monkeypatch.setattr(main, "_update_preflight_handled", lambda args: False)
     monkeypatch.setattr(main, "_install_hangup_protection", lambda **kw: None)
     monkeypatch.setattr(main, "_finalize_update_output", lambda state: None)
