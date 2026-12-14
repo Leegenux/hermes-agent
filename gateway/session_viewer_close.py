@@ -78,6 +78,8 @@ async def close_viewer_session(authority, session_id, reason):
         return  # a viewer attached while the detach was off the loop: nothing closes or ends
     if is_history_mount(live):
         return  # stored history: no route, agent or delegation of its own
+    if reason not in ORPHAN_REASONS:
+        authority.record_collab_stop_sync(session_id)
     from tools.async_delegation import interrupt_for_session, refuse_for_session
     route = live.route
     parents = tuple(dict.fromkeys((session_id, _physical_target(authority, session_id))))
@@ -86,6 +88,13 @@ async def close_viewer_session(authority, session_id, reason):
         interrupt_for_session(session_key=route, parent_session_id=parent, reason=f'viewer_close:{reason}')
     authority.pending_closes[session_id] = close = _PendingClose(reason)
     await _store_and_settle(authority, session_id, live, close)
+    if reason not in ORPHAN_REASONS:
+        from persistence_assembly import store_location
+        from tools.delegate_tool_wake import cancel_root_wakes
+        # Persist the close before yielding to this compensation; the bridge must run off-loop.
+        if (path := store_location(authority.persistence.scope)) is not None:
+            for parent in parents:
+                await asyncio.to_thread(cancel_root_wakes, str(path), parent)
 
 
 async def _store_and_settle(authority, session_id, live, close):

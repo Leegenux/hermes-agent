@@ -137,8 +137,11 @@ def _open_child_session_db(parent_agent) -> Any:
     if parent_session_db is None:
         return None
     with _quiet("subagent: failed to open dedicated session store; child persistence disabled", exc_info=True):
+        from agent.agent_init_session import stand_in_interface
         from persistence_assembly import Persistence, open_persistence, profile_scope
         parent_persistence = getattr(parent_agent, "persistence", None)
+        if not isinstance(parent_persistence, Persistence):
+            parent_persistence = stand_in_interface(parent_session_db)
         if isinstance(parent_session_db, Persistence):
             scope = parent_session_db.scope
         elif isinstance(parent_persistence, Persistence):
@@ -268,6 +271,7 @@ def _build_child_agent(
     child_prompt = _build_child_system_prompt(
         workspace_path=_resolve_workspace_hint(parent_agent), role=effective_role,
         max_spawn_depth=max_spawn, child_depth=child_depth,
+        messaging_available="agent_messaging" in child_toolsets,
     )
     parent_api_key = getattr(parent_agent, "api_key", None)
     if (not parent_api_key) and hasattr(parent_agent, "_client_kwargs"):
@@ -360,6 +364,15 @@ def _build_child_agent(
     child_session_ref["session_id"] = getattr(child, "session_id", "") or ""
     child._progress_identity_ref = child_session_ref
     child._delegate_depth, child._delegate_role = child_depth, effective_role  # post-degrade role
+    # Stable same-tree identity: every descendant carries its tree root and the
+    # profile whose state.db it writes, so messaging can fail closed across trees
+    # and profiles without trusting model-supplied ids.
+    _parent_root = getattr(parent_agent, "_delegate_root_session_id", None)
+    if not isinstance(_parent_root, str) or not _parent_root:
+        _parent_root = getattr(parent_agent, "session_id", None)
+    child._delegate_root_session_id = _parent_root if isinstance(_parent_root, str) and _parent_root else None
+    from tools.delegate_tool_messages import _profile_key as _delegate_profile_key
+    child._delegate_profile_key = _delegate_profile_key(parent_agent)
     # Plugins see one conversation per delegation tree.
     from agent.prompt_cache_scope import conversation_id, sibling_cache_scope
     child._inherited_conversation_id = conversation_id(parent_agent)
@@ -385,6 +398,8 @@ def _build_child_agent(
     child._delegate_resume = {  # for action='continue'
         "goal": goal, "context": context, "toolsets": list(child_toolsets),
         "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
+        "root_session_id": child._delegate_root_session_id,
+        "profile_key": child._delegate_profile_key,
     }
     if child_pool is not None:
         child._credential_pool = child_pool
@@ -432,6 +447,17 @@ def _run_single_child(
             child, parent_agent, goal, owner_session_id=owner_session_id, owner_transport=owner_transport,
             owner_session_record=owner_session_record,
         )
+        _collab_refusal = getattr(child, "_delegate_collab_refused", None)
+        if isinstance(_collab_refusal, str) and _collab_refusal:
+            # The tree was stopped between the durable dispatch admission and registration. No
+            # model turn starts; the message row is already rejected ``tree_stopped``.
+            if child_pool is not None and leased_cred_id is not None:
+                child_pool.release_lease(leased_cred_id)
+            heartbeat.stop()
+            from tools.delegate_tool_resumable import release_unstarted
+            release_unstarted(child)
+            _close_child(child, "Failed to close refused collaboration continuation")
+            return _fabricated_entry(task_index, "error", str(_collab_refusal), child)
     except BaseException:
         # Nothing below runs, so a continued child's durable claim is handed back here.
         from tools.delegate_tool_resumable import release_unstarted
@@ -922,8 +948,8 @@ DELEGATE_TASK_SCHEMA = {
             "subagent_id": _p("string", "Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list')."),
             "message": _p(
                 "string",
-                "Required for action='steer': the course correction, delivered to the child as a user "
-                "message after its current tool calls. Be directive and specific. "
+                "Required for action='steer': the course correction, appended to "
+                "the child's next tool result mid-run. Be directive and specific. "
                 "For 'continue': the child's next instruction.",
             ),
         },

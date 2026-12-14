@@ -264,7 +264,6 @@ def _(rid, params: dict) -> dict:
 # One-expression handlers: name → (fail_code, payload builder(params)).
 _SIMPLE_RPCS = {
     # Session-scoped view of the background process registry (desktop status stack).
-    "process.stop": (5010, lambda params: {"killed": _tools_mod("tools.process_registry").process_registry.kill_all(source="process.stop")}),
     # Re-read ``~/.hermes/.env`` (CLI ``/reload`` parity); built agents keep their pool, ``/new`` resolves fresh.
     "reload.env": (5015, lambda params: {"updated": int(_tools_mod("hermes_cli.config").reload_env())}),
     "plugins.list": (5032, lambda params: {"plugins": [
@@ -280,6 +279,42 @@ for _name, (_code, _build) in _SIMPLE_RPCS.items():
     # Look the builder up at call time: bind_module rebinds the table's lambdas onto server globals.
     _rpc(_name, _code)(lambda rid, params, _n=_name: _ok(rid, _SIMPLE_RPCS[_n][1](params)))
 del _name, _code, _build
+def _stop_session_collaboration(session):
+    if not session:
+        return
+    agent = session.get("agent")
+    try:
+        from tools.delegate_tool_collab import db_path_for
+        from tools.delegate_tool_messages import note_user_stop
+        from tools.delegate_tool_wake import cancel_root_wakes
+        path = db_path_for(agent, fallback=False)
+        if not path:
+            return
+        ids = dict.fromkeys(x for x in (session.get("session_key"), getattr(agent, "session_id", None)) if x)
+        lineage = getattr(getattr(agent, "persistence", None), "lineage", None)
+        if lineage is not None:
+            for sid in tuple(ids):
+                for resolve in (lineage.lineage, lineage.tip):
+                    try:
+                        value = resolve(sid)
+                    except Exception:
+                        continue  # The session id itself still has to be stopped.
+                    for candidate in value if isinstance(value, (list, tuple)) else (value,):
+                        if isinstance(candidate, str) and candidate:
+                            ids[candidate] = None
+        for sid in ids:
+            if note_user_stop(path, sid, root_agent=agent):
+                cancel_root_wakes(path, sid)
+    except Exception:
+        logger.warning("legacy collaboration cleanup failed", exc_info=True)
+
+
+@_rpc("process.stop", 5010, live_session=True)
+def _process_stop(rid, params, session):
+    _stop_session_collaboration(session)
+    return _ok(rid, {"killed": _tools_mod("tools.process_registry").process_registry.kill_all(source="process.stop")})
+
+
 _rpc("process.list", 5010, live_session=True)(
     lambda rid, params, session: _ok(rid, {"processes": _session_processes(session)}))
 
