@@ -5,6 +5,8 @@ The referenced-script walk reads scripts from disk, but ``cat > P <<'EOF' ... EO
 body itself is masked as documentation (#88336).
 """
 
+import shlex
+
 import pytest
 
 from cron.lifecycle_guard import contains_gateway_lifecycle_command_or_referenced_script as guard
@@ -23,10 +25,11 @@ BODY = "#!/usr/bin/env bash\nsleep 300\nsystemctl --user restart hermes-gateway.
 )
 def test_written_then_executed_heredoc_body_blocks(tmp_path, run):
     script = tmp_path / "gw.sh"
+    target = shlex.quote(script.as_posix())
     command = (
-        f"cat > {script} <<'EOF'\n{BODY}EOF\n"
-        f"chmod +x {script}\n"
-        + run.format(script=script, dir=tmp_path)
+        f"cat > {target} <<'EOF'\n{BODY}EOF\n"
+        f"chmod +x {target}\n"
+        + run.format(script=target, dir=shlex.quote(tmp_path.as_posix()))
     )
     assert not script.exists()
     assert guard(command, cwd=str(tmp_path)) is True
