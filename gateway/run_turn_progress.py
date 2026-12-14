@@ -341,14 +341,11 @@ class GatewayTurnProgressMixin:
         cmd_full = args["command"].rstrip()
         header = "" if self._ctx.last_was_terminal_block[0] else t("gateway.progress.tool_head", emoji=emoji, tool=tool_name) + "\n"
         cap = self._preview_cap()
-        lines = cmd_full.splitlines()
-        cmd_short = lines[0] if lines else cmd_full
-        if cap <= 0 or len(cmd_full) <= cap:
-            cmd_short = cmd_full  # fits the budget (or no budget): eliding a visible command is noise
-        elif len(cmd_short) > cap:
-            cmd_short = "." * cap if cap <= 3 else cmd_short[:cap - 3] + "..."
-        elif len(lines) > 1:
-            cmd_short += " ..."
+        cmd_short = cmd_full
+        if 0 < cap < len(cmd_full):
+            from agent.display import _tail_trunc
+            lines = cmd_full.splitlines()
+            cmd_short = _tail_trunc(lines[0] + (" ..." if len(lines) > 1 else ""), cap)
         return f"{header}```\n{cmd_full}\n```", f"{header}```\n{cmd_short}\n```"
 
     def _progress_build_message(self, tool_name, preview, args) -> Optional[str]:

@@ -92,6 +92,18 @@ def test_multiline_command_is_shown_whole_when_it_fits_the_budget():
     assert "..." not in short
 
 
+def test_multiline_ellipsis_stays_inside_the_preview_budget():
+    from agent.display import set_tool_preview_max_len
+    from gateway.run_turn_progress import GatewayTurnProgressMixin
+
+    progress = object.__new__(GatewayTurnProgressMixin)
+    progress._ctx = types.SimpleNamespace(last_was_terminal_block=[False])
+    set_tool_preview_max_len(8)
+    _, short = progress._progress_terminal_blocks(
+        types.SimpleNamespace(supports_code_blocks=True), 'terminal', {'command': '12345678\nsecond'}, '')
+    assert short.splitlines()[-2] == '12345...'
+
+
 def test_streamed_tool_chrome_honours_zero_cap():
     """The base adapter's structured tool chrome reads 0 as no cap too."""
     from agent.display import set_tool_preview_max_len

@@ -813,11 +813,8 @@ class CLIStreamMixin:
         if event_type != "tool.started":
             return self._show_tool_progress(event_type, function_name, preview, kwargs.get("percent"))
         if function_name and not function_name.startswith("_"):
-            from agent.display import get_tool_preview_max_len, tool_row_emoji
-            label = preview or function_name
-            _pl = get_tool_preview_max_len() or 0
-            if _pl > 0 and len(label) > _pl:
-                label = label[:_pl - 3] + "..."
+            from agent.display import _tail_trunc, get_tool_preview_max_len, tool_row_emoji
+            label = _tail_trunc(preview or function_name, get_tool_preview_max_len())
             self._spinner_text = f"{tool_row_emoji(function_name, function_args)} {label}"
             self.__dict__.setdefault("_running_tool_labels", {}).setdefault(function_name, []).append(self._spinner_text)
             self._tool_start_time = time.monotonic()
