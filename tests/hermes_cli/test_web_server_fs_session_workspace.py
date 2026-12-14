@@ -3,6 +3,7 @@ Docker sandbox (#143655's mapping), and refuses a session it cannot see. A sessi
 per-workspace sandbox only with ``docker_mount_cwd_to_workspace`` on; without it every session
 shares the profile sandbox, and a ``*_ws_*`` copy an older build left behind is not its own."""
 
+import os
 import shutil
 from pathlib import Path
 
@@ -29,6 +30,11 @@ def client():
                 delattr(web_server.app.state, "auth_required")
         else:
             web_server.app.state.auth_required = previous
+
+
+# A directory junction needs no symlink privilege on Windows. Keep real file
+# symlinks on POSIX and exercise the same outside files through either link.
+_ESCAPE = "escape/secret" if os.name == "nt" else "escape"
 
 
 def _workspace_sandbox(sandbox: Path, cwd: Path) -> Path:
@@ -62,8 +68,15 @@ def sandboxes(monkeypatch, tmp_path):
         (root / "note.txt").write_text(f"{label} note", encoding="utf-8")
     (outside / "secret.mp4").write_bytes(b"outside-clip")
     (outside / "secret.txt").write_text("outside note", encoding="utf-8")
-    (own / "escape.mp4").symlink_to(outside / "secret.mp4")
-    (own / "escape.txt").symlink_to(outside / "secret.txt")
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(own / "escape"))
+    else:
+        (own / "escape.mp4").symlink_to(outside / "secret.mp4")
+        (own / "escape.txt").symlink_to(outside / "secret.txt")
+    for ext in ("txt", "mp4"):
+        assert (own / f"{_ESCAPE}.{ext}").samefile(outside / f"secret.{ext}")
     monkeypatch.setenv("TERMINAL_SANDBOX_DIR", str(sandbox))
     monkeypatch.setenv("TERMINAL_ENV", "docker")
     monkeypatch.setenv("TERMINAL_CONTAINER_PERSISTENT", "true")
@@ -159,7 +172,7 @@ def test_stream_refuses_a_session_this_profile_does_not_own(client, sandboxes, m
     assert client.post("/api/files/ticket", json={"route": "stream", **params}).status_code == 404
 
 
-@pytest.mark.parametrize("path", ["/workspace/escape.mp4", "/workspace/../outside/secret.mp4"])
+@pytest.mark.parametrize("path", [f"/workspace/{_ESCAPE}.mp4", "/workspace/../outside/secret.mp4"])
 def test_stream_refuses_a_clip_outside_the_sessions_workspace(client, sandboxes, path):
     response = client.get("/api/files/stream", params={"path": path, "session_id": "sess-ws"})
 
@@ -211,10 +224,10 @@ def test_read_text_refuses_a_session_this_profile_does_not_own(client, sandboxes
 
 
 @pytest.mark.parametrize("path", [
-    "/workspace/escape.txt",
-    "file:///workspace/escape.txt",
+    f"/workspace/{_ESCAPE}.txt",
+    f"file:///workspace/{_ESCAPE}.txt",
     "/workspace/../outside/secret.txt",
-    "file:///workspace/sub/../escape.txt",
+    f"file:///workspace/sub/../{_ESCAPE}.txt",
 ])
 def test_read_text_refuses_a_file_outside_the_sessions_workspace(client, sandboxes, path):
     response = client.get("/api/fs/read-text", params={"path": path, "session_id": "sess-ws"})
@@ -411,8 +424,8 @@ def test_a_cwd_mounted_session_this_profile_does_not_own_is_refused(client, cwd_
 
 
 @pytest.mark.parametrize("path", [
-    "/workspace/escape.txt",
-    "file:///workspace/escape.txt",
+    f"/workspace/{_ESCAPE}.txt",
+    f"file:///workspace/{_ESCAPE}.txt",
     "/workspace/../outside/secret.txt",
 ])
 def test_save_refuses_a_file_outside_the_sessions_workspace(client, sandboxes, path):
@@ -422,4 +435,8 @@ def test_save_refuses_a_file_outside_the_sessions_workspace(client, sandboxes, p
 
     assert response.status_code in (400, 403, 404), response.text
     assert (sandboxes["outside"] / "secret.txt").read_text(encoding="utf-8") == "outside note"
-    assert (sandboxes["own"] / "escape.txt").is_symlink()
+    if os.name == "nt":
+        assert (sandboxes["own"] / "escape").is_junction()
+    else:
+        assert (sandboxes["own"] / "escape.txt").is_symlink()
+    assert (sandboxes["own"] / f"{_ESCAPE}.txt").samefile(sandboxes["outside"] / "secret.txt")
