@@ -1,6 +1,7 @@
 """Binding projections preserve the stored scalar and timestamp semantics."""
 
 from dataclasses import replace
+import time
 
 import pytest
 
@@ -36,10 +37,9 @@ def test_binding_refuses_unbindable_chat_ids_atomically(backend, scope_a, value,
     assert store_a.routing.load_routing_entries() == {}
 
 
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="changing the process timezone requires time.tzset")
 def test_naive_binding_timestamp_uses_local_timezone(backend, scope_a, monkeypatch):
     store_a = backend.open(scope_a)
-    import time
-
     binding = make_binding()
     binding = replace(binding, entry={**binding.entry, "created_at": "2026-09-16T10:00:00"})
     epoch = begin(store_a)
