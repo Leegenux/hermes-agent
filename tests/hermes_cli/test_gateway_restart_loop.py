@@ -1691,7 +1691,12 @@ class TestTerminalToolGatewayLifecycleGuardRemote:
             lambda: inside_gateway,
         )
 
-    def test_nested_remote_script_uses_posix_parent(self):
+    @pytest.mark.parametrize("cwd, script", [
+        ("/remote", "sub/outer.sh"),
+        (None, "/remote/sub/outer.sh"),
+        ("C:/local", "/remote/sub/outer.sh"),
+    ])
+    def test_nested_remote_script_uses_posix_parent(self, cwd, script):
         from cron.lifecycle_guard import contains_gateway_lifecycle_command_or_referenced_script
 
         scripts = {
@@ -1699,7 +1704,7 @@ class TestTerminalToolGatewayLifecycleGuardRemote:
             "/remote/sub/inner.sh": "hermes gateway restart",
         }
         assert contains_gateway_lifecycle_command_or_referenced_script(
-            "bash sub/outer.sh", cwd="/remote", read_remote_script=scripts.get
+            f"bash {script}", cwd=cwd, read_remote_script=scripts.get
         ) is True
 
     def test_remote_backend_script_read_uses_env_execute(self, monkeypatch, tmp_path):

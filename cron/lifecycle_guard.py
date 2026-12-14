@@ -1097,7 +1097,9 @@ def _resolved_or_nothing(candidate: str, cwd: Optional[str]) -> Iterator[Path]:
     path = _expand_candidate_path(candidate)
     if path is None:
         return
-    if not path.is_absolute():
+    # A POSIX absolute reference already has a root. Adding a Windows cwd
+    # would irreversibly turn it into a drive path before the remote read.
+    if not path.is_absolute() and not candidate.startswith("/"):
         try:
             path = Path(cwd or Path.cwd()) / path
         except OSError:
