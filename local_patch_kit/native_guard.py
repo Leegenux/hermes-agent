@@ -2,11 +2,13 @@
 import argparse
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 def paths(root):
@@ -77,15 +79,62 @@ def driver_module(root):
     return module
 
 
-def manifest_for(root, driver):
+def manifest_for(root, driver, target=None):
     """``manifest-<HEAD>.json`` when that commit has a ported set staged, else ``manifest.json``.
     A newer commit with nothing staged falls back to the old set, which then fails closed."""
     root, kit, _, _ = paths(root)
-    head = driver.git(root, 'rev-parse', 'HEAD')
-    if head.returncode:
-        raise RuntimeError('git cannot name the checked-out commit')
-    staged = kit / f"manifest-{head.stdout.decode('ascii').strip()}.json"
+    if target is None:
+        head = driver.git(root, 'rev-parse', 'HEAD')
+        if head.returncode:
+            raise RuntimeError('git cannot name the checked-out commit')
+        target = head.stdout.decode('ascii').strip()
+    staged = kit / f'manifest-{target}.json'
     return staged if staged.is_file() else kit / 'manifest.json'
+
+
+def preflight(root, target):
+    """Rehearse the selected commit's registered blobs before autostash or checkout."""
+    root, kit, _, _ = paths(root)
+    if not target or len(target) not in (40, 64) or any(c not in '0123456789abcdef' for c in target):
+        raise ValueError('expected the full update commit id')
+    read_intent(root)
+    driver = driver_module(root)
+    manifest = manifest_for(root, driver, target)
+    names = {p for _, chunks in driver.load_manifest(manifest) for p, _ in chunks}
+    listing = driver.git(root, 'ls-tree', '-rz', '--full-tree', target)
+    if listing.returncode:
+        raise RuntimeError('cannot read target tree ' + target)
+    blobs = {}
+    for entry in listing.stdout.split(b'\0'):
+        if not entry:
+            continue
+        info, name = entry.split(b'\t', 1)
+        path = name.decode('utf-8', 'surrogateescape')
+        if path in names:
+            mode, kind, oid = info.split()
+            if kind != b'blob' or mode not in (b'100644', b'100755'):
+                raise RuntimeError('non-regular target: ' + path)
+            blobs[path] = oid
+    result = driver.git(root, 'cat-file', '--batch', data=b''.join(oid + b'\n' for oid in blobs.values()))
+    if result.returncode:
+        raise RuntimeError('cannot read target blobs for ' + target)
+    data = io.BytesIO(result.stdout)
+    with tempfile.TemporaryDirectory(dir=kit, prefix='target-') as temp:
+        stage = Path(temp)
+        if driver.git(stage, 'init', '-q').returncode:
+            raise RuntimeError('cannot initialize target rehearsal')
+        for path, oid in blobs.items():
+            header = data.readline().split()
+            if len(header) != 3 or header[:2] != [oid, b'blob']:
+                raise RuntimeError('missing target blob: ' + path)
+            dest = stage / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data.read(int(header[2])))
+            if data.read(1) != b'\n':
+                raise RuntimeError('truncated target blob: ' + path)
+        report = driver.replay(stage, manifest, apply=False, workspace=kit / 'native-scratch')
+    read_intent(root)
+    return report
 
 
 def rehearse(root, *, apply=False):
@@ -190,7 +239,8 @@ def verify_resume(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=['prepare', 'complete', 'launch', 'resume'])
+    parser.add_argument('phase', choices=['prepare', 'preflight', 'complete', 'launch', 'resume'])
+    parser.add_argument('--target')
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--owner', type=int)
     args = parser.parse_args()
@@ -199,6 +249,8 @@ def main():
             if args.owner is None:
                 raise ValueError('prepare requires updater process owner')
             result = prepare(args.root, args.owner)
+        elif args.phase == 'preflight':
+            result = preflight(args.root, args.target)
         elif args.phase == 'complete':
             result = complete(args.root)
         elif args.phase == 'resume':

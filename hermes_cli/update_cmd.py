@@ -1965,6 +1965,16 @@ def _cmd_update_impl_body(args, gateway_mode: bool):
                 target_ref = held
                 held_message = f"✓ Holding at this build until a newer {channel} release ships."
         _refuse_before_commit_point(git_cmd, target_ref, _windows_gateway_resume)
+        selected = None
+        if _local_patches.enabled(_m().PROJECT_ROOT) and not (is_fork and not release_sha):
+            selected = _resolved_commit(git_cmd, target_ref or f"origin/{branch}")
+            try:
+                _local_patches.check_target(_m().PROJECT_ROOT, selected)
+            except (RuntimeError, KeyboardInterrupt):
+                _record_stop("local_patch_preflight_failed")
+                _local_patches.verify_resume(_m().PROJECT_ROOT)
+                _resume_paused_gateways_at_exit(_windows_gateway_resume, completion_request)
+                raise
         _plan = _prepare_checkout_for_update(
             git_cmd, branch, current_branch, is_fork=is_fork, assume_yes=assume_yes,
             gateway_mode=gateway_mode, gw_input_fn=gw_input_fn, switch_branch=opts.switch_branch,
@@ -1998,7 +2008,7 @@ def _cmd_update_impl_body(args, gateway_mode: bool):
             rollback_branch=_plan.rollback_branch,
             sync_upstream=is_fork and branch == "main" and not release_sha, assume_yes=assume_yes,
             in_place_update=_plan.in_place_update, _windows_gateway_resume=_windows_gateway_resume,
-            expected_sha=completion_request.get("expected_sha"))
+            expected_sha=completion_request.get("expected_sha") or selected)
         _apply_pulled_update(
             git_cmd, branch, movement_baseline, _plan,
             _windows_gateway_resume=_windows_gateway_resume, completion_request=completion_request)

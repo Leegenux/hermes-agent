@@ -13,7 +13,7 @@ def enabled(root: Path) -> bool:
         'native-binding.json', 'native-update-pending.json'))
 
 
-def _run(root: Path, phase: str) -> None:
+def _run(root: Path, phase: str, *, target: str | None = None) -> None:
     root = Path(root).resolve()
     if not enabled(root):
         return
@@ -21,6 +21,8 @@ def _run(root: Path, phase: str) -> None:
     command = [sys.executable, '-I', '-S', '-B', '-u', str(guard), phase, '--root', str(root)]
     if phase == 'prepare':
         command.extend(['--owner', str(os.getpid())])
+    if target is not None:
+        command.extend(['--target', target])
     try:
         result = subprocess.run(command, cwd=root, stdin=subprocess.DEVNULL, timeout=300, check=False)
     except subprocess.TimeoutExpired as exc:
@@ -33,6 +35,10 @@ def _run(root: Path, phase: str) -> None:
 
 def prepare_update(root: Path) -> None:
     _run(root, 'prepare')
+
+
+def check_target(root: Path, target: str) -> None:
+    _run(root, 'preflight', target=target)
 
 
 def complete_update(root: Path) -> None:

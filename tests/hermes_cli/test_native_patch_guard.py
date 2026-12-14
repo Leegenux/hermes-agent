@@ -92,6 +92,28 @@ def _move_head_with_ported_set(root, registry):
         id='example', patch='example-ported.patch', sha256=hashlib.sha256(patch).hexdigest(), paths=['example.py'])]))
 
 
+def test_preflight_checks_selected_commit_before_source_move(kit):
+    from hermes_cli import update_local_patches as patches
+    root, registry = kit
+    target, content = _move_head_with_ported_set(root, registry)
+    subprocess.run(['git', '-C', str(root), 'checkout', '-q', 'HEAD^'], check=True)
+    (root / 'example.py').write_text('answer = 2\n')
+    head = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'])
+    guard.prepare(root, os.getpid())
+    with pytest.raises(RuntimeError, match='preflight'):
+        patches.check_target(root, target)
+    assert (root / 'example.py').read_text() == 'answer = 2\n'
+    assert subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD']) == head
+    guard.verify_resume(root)
+    assert not pending(registry).exists()
+    (registry / f'manifest-{target}.json').write_text(content, encoding='utf-8')
+    guard.prepare(root, os.getpid())
+    patches.check_target(root, target)
+    assert pending(registry).exists()
+    assert (root / 'example.py').read_text() == 'answer = 2\n'
+    guard.verify_resume(root)
+
+
 def test_manifest_for_new_head_replays_ported_set(kit):
     root, registry = kit
     original = (registry / 'manifest.json').read_bytes()
