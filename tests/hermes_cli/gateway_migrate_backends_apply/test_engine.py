@@ -80,35 +80,6 @@ def test_a_specific_ip_backend_is_probed_where_it_listens_and_verified_on_ip_and
     assert ("127.0.0.1", 9119) in after_stop  # the loopback companion was verified too
 
 
-@pytest.fixture
-def creation_mode(monkeypatch):
-    """Check real POSIX bits, or the mode requested at creation on Windows (not an ACL check)."""
-    if os.name != "nt":
-        return lambda path: stat.S_IMODE(os.stat(path).st_mode)
-
-    modes = {}
-    real_open, real_replace = os.open, os.replace
-
-    def create(path, flags, mode=0o777, **kwargs):
-        fd = real_open(path, flags, mode, **kwargs)
-        if flags & os.O_CREAT and flags & os.O_EXCL:
-            modes[Path(path)] = mode
-        return fd
-
-    def replace(src, dst, **kwargs):
-        real_replace(src, dst, **kwargs)
-        modes[Path(dst)] = modes.pop(Path(src), None)
-
-    monkeypatch.setattr(os, "open", create)
-    monkeypatch.setattr(os, "replace", replace)
-
-    def requested(path):
-        assert Path(path).is_file()
-        return modes[Path(path)]
-
-    return requested
-
-
 def test_never_prints_a_secret_and_carries_credentials_into_a_private_env(home, capsys, creation_mode):
     host = FakeHost(home)
 
