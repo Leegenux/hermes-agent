@@ -416,6 +416,7 @@ async def stop_processes(connection, ref, params):
         raise AuthorityRefusal('invalid_params')
     registry, targets = _owned_targets(connection, ref, params,
                                        select=lambda p: not p.exited or p._scope_stop_pending)
+    await connection.authority.record_collab_stop(ref.session_id)
 
     def kill():
         results = [registry.kill_process(pid, source='process.stop', consume_output=False) for pid in targets]
