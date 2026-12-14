@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from gateway.platforms.helpers import typing_pause_key
 from plugins.platforms.telegram.telegram_draft_budget import claim_ai_action
 from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id
 
@@ -45,7 +44,7 @@ def _typing_in_cooldown(adapter: Any, chat_id: Any) -> bool:
 
 def _paused(adapter: Any, chat_id: Any, metadata=None) -> bool:
     paused = getattr(adapter, '_typing_paused', ())
-    return chat_id in paused or typing_pause_key(chat_id, metadata) in paused
+    return str(chat_id) in paused or (str(chat_id), adapter._metadata_thread_id(metadata)) in paused
 
 
 def _waiting_turn(adapter: Any, chat_id: Any, metadata, now: float) -> tuple[dict, str | None]:
@@ -54,7 +53,12 @@ def _waiting_turn(adapter: Any, chat_id: Any, metadata, now: float) -> tuple[dic
     paused = getattr(adapter, '_typing_paused', ())
     queues: dict = adapter.__dict__.setdefault('_telegram_typing_waiters', {})
     for chat, waiting in list(queues.items()):
-        for topic, (seen, _served, _first_seen, pause_scope) in list(waiting.items()):
+        for topic, entry in list(waiting.items()):
+            if len(entry) == 2:
+                # The previous gate tracked only last seen and last served.
+                seen, served = entry
+                entry = waiting[topic] = (seen, served, seen, (chat, topic))
+            seen, _served, _first_seen, pause_scope = entry
             if now - seen > TYPING_TOPIC_IDLE_SECS or pause_scope[0] in paused or pause_scope in paused:
                 waiting.pop(topic)
         if not waiting:
@@ -62,7 +66,7 @@ def _waiting_turn(adapter: Any, chat_id: Any, metadata, now: float) -> tuple[dic
     topic = adapter._metadata_thread_id(metadata)
     waiting = queues.setdefault(key, {})
     previous = waiting.get(topic, (now, float('-inf'), now))
-    waiting[topic] = (now, previous[1], previous[2], typing_pause_key(chat_id, metadata))
+    waiting[topic] = (now, previous[1], previous[2], (str(chat_id), topic))
     return waiting, topic
 
 
