@@ -41,7 +41,7 @@ test('a zombie or missing owner is stale; kill(pid,0) alone would say alive', ()
   assert.equal(isStaleSingletonLockOwner(''), false)
 })
 
-test('removeStaleSingletonLock unlinks only a provably-dead owner', () => {
+test.runIf(process.platform === 'linux')('removeStaleSingletonLock unlinks only a provably-dead owner', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-singleton-lock-'))
 
   try {

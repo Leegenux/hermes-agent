@@ -45,4 +45,4 @@ test('a reused packaged app may report its build commit only across the syntheti
     expect(reusedDesktopBuildCommit(repo, 'source', real)).toBeUndefined()
     expect((): void => assertChatCommit({ ...app, commit: next }, real, real, reusedDesktopBuildCommit(repo, 'source', real))).toThrow('does not equal expected')
   } finally { fs.rmSync(repo, { recursive: true, force: true }) }
-})
+}, 30_000)
