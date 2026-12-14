@@ -36,14 +36,14 @@ def test_written_then_executed_heredoc_body_blocks(tmp_path, run):
 
 
 def test_tee_written_then_executed_heredoc_body_blocks(tmp_path):
-    script = tmp_path / "gw.sh"
+    script = shlex.quote((tmp_path / "gw.sh").as_posix())
     command = f"cat <<'EOF' | tee {script} >/dev/null\n{BODY}EOF\nbash {script}"
     assert guard(command, cwd=str(tmp_path)) is True
 
 
 def test_written_but_not_executed_runbook_stays_allowed(tmp_path):
     """#88336: a cat body that is only written (or only read back) is documentation."""
-    runbook = tmp_path / "runbook.md"
+    runbook = shlex.quote((tmp_path / "runbook.md").as_posix())
     command = (
         f"cat > {runbook} <<'EOF'\na human can run: hermes gateway restart\nEOF\n"
         f"cat {runbook}"
@@ -52,7 +52,7 @@ def test_written_but_not_executed_runbook_stays_allowed(tmp_path):
 
 
 def test_written_then_executed_harmless_body_stays_allowed(tmp_path):
-    script = tmp_path / "build.sh"
+    script = shlex.quote((tmp_path / "build.sh").as_posix())
     command = f"cat > {script} <<'EOF'\necho building\nEOF\nbash {script}"
     assert guard(command, cwd=str(tmp_path)) is False
 
@@ -73,7 +73,7 @@ def _write(script, body, op=">"):
 def test_every_body_written_to_a_path_is_scanned(tmp_path, shape):
     """A later write to the same path must not hide an earlier lifecycle body: the script may run
     between the writes, and ``>>`` keeps every appended body."""
-    script = tmp_path / "gw.sh"
+    script = shlex.quote((tmp_path / "gw.sh").as_posix())
     command = shape.format(
         script=script,
         w_life=_write(script, BODY), w_ok=_write(script, "echo ok\n"),
@@ -85,30 +85,33 @@ def test_every_body_written_to_a_path_is_scanned(tmp_path, shape):
 @pytest.mark.parametrize(
     "run",
     [
-        "systemd-run --user --on-active=300 /bin/bash -c '{script}'",
-        "nohup sh -c 'sleep 300; {script}' &",
-        "sh -c 'bash {script}'",
-        "su -c 'bash {script}'",
-        "env -S 'bash {script}'",
-        "bash -c \"sh -c 'bash {script}'\"",
+        "systemd-run --user --on-active=300 /bin/bash -c {direct}",
+        "nohup sh -c {delayed} &",
+        "sh -c {shell}",
+        "su -c {shell}",
+        "env -S {shell}",
+        "bash -c {nested}",
     ],
 )
 def test_written_script_run_from_nested_shell_payload_blocks(tmp_path, run):
-    script = tmp_path / "gw.sh"
-    command = _write(script, BODY) + f"chmod +x {script}\n" + run.format(script=script)
+    script = shlex.quote((tmp_path / "gw script.sh").as_posix())
+    shell = shlex.quote(f"bash {script}")
+    invoke = run.format(direct=shlex.quote(script), delayed=shlex.quote(f"sleep 300; {script}"),
+                        shell=shell, nested=shlex.quote(f"sh -c {shell}"))
+    command = _write(script, BODY) + f"chmod +x {script}\n" + invoke
     assert guard(command, cwd=str(tmp_path)) is True
 
 
 def test_nested_payload_running_harmless_written_script_stays_allowed(tmp_path):
-    script = tmp_path / "build.sh"
-    command = _write(script, "echo building\n") + f"sh -c 'bash {script}'"
+    script = shlex.quote((tmp_path / "build.sh").as_posix())
+    command = _write(script, "echo building\n") + "sh -c " + shlex.quote(f"bash {script}")
     assert guard(command, cwd=str(tmp_path)) is False
 
 
 def test_large_write_then_run_is_not_charged_twice(tmp_path):
     """The body is a substring of the already-charged command: scanning it as the script must not
     exhaust the line budget a second time."""
-    script = tmp_path / "big.sh"
+    script = shlex.quote((tmp_path / "big.sh").as_posix())
     body = "echo line\n" * 10_000
     assert guard(_write(script, body) + f"bash {script}", cwd=str(tmp_path)) is False
 
@@ -124,7 +127,7 @@ def test_large_write_then_run_is_not_charged_twice(tmp_path):
     ],
 )
 def test_redirect_spellings_write_then_run_block(tmp_path, opener, run):
-    script = tmp_path / "gw.sh"
+    script = shlex.quote((tmp_path / "gw.sh").as_posix())
     command = opener.format(script=script) + f"\n{BODY}EOF\n" + run.format(script=script)
     assert guard(command, cwd=str(tmp_path)) is True
 
@@ -132,14 +135,14 @@ def test_redirect_spellings_write_then_run_block(tmp_path, opener, run):
 def test_overwrites_are_scanned_as_separate_file_versions(tmp_path):
     """Joined, these two overwrites form a masked ``cat <<'DOC'`` heredoc, but the file the last
     write leaves runs the restart."""
-    script = tmp_path / "gw.sh"
+    script = shlex.quote((tmp_path / "gw.sh").as_posix())
     command = _write(script, "cat <<'DOC'\n") + _write(script, "hermes gateway restart\nDOC\n")
     assert guard(command + f"bash {script}", cwd=str(tmp_path)) is True
 
 
 def test_command_split_across_appends_is_scanned_as_the_appended_file(tmp_path):
     """``>>`` appends build one file: a command split across two appended bodies still runs."""
-    script = tmp_path / "gw.sh"
+    script = shlex.quote((tmp_path / "gw.sh").as_posix())
     command = _write(script, "hermes \\\n", ">>") + _write(script, "gateway restart\n", ">>")
     assert guard(command + f"bash {script}", cwd=str(tmp_path)) is True
 
@@ -150,7 +153,7 @@ def test_path_nothing_wrote_is_not_scanned_as_an_empty_body(tmp_path, monkeypatc
     from cron import lifecycle_guard
 
     monkeypatch.setattr(lifecycle_guard, "_MAX_REFERENCED_SCRIPT_DEPTH", 1)
-    assert guard(f"bash {tmp_path / 'missing.sh'}", cwd=str(tmp_path)) is False
+    assert guard(f"bash {shlex.quote((tmp_path / 'missing.sh').as_posix())}", cwd=str(tmp_path)) is False
 
 
 def test_one_body_run_from_many_paths_is_charged_after_its_first_scan(tmp_path, monkeypatch):
@@ -159,9 +162,9 @@ def test_one_body_run_from_many_paths_is_charged_after_its_first_scan(tmp_path, 
     from cron import lifecycle_guard
 
     monkeypatch.setattr(lifecycle_guard, "_MAX_LIFECYCLE_SCAN_LINES", 300)
-    paths = " ".join(str(tmp_path / f"s{i}.sh") for i in range(5))
-    command = f"cat <<'EOF' | tee {paths} >/dev/null\n" + "echo line\n" * 100 + "EOF\n"
-    command += "\n".join(f"bash {path}" for path in paths.split())
+    paths = [shlex.quote((tmp_path / f"s{i}.sh").as_posix()) for i in range(5)]
+    command = f"cat <<'EOF' | tee {' '.join(paths)} >/dev/null\n" + "echo line\n" * 100 + "EOF\n"
+    command += "\n".join(f"bash {path}" for path in paths)
     unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(command, cwd=str(tmp_path))
     assert unsafe is True
     assert refusal is not None and "budget" in refusal
@@ -173,7 +176,7 @@ def test_joined_appends_are_charged_as_new_text(tmp_path, monkeypatch):
     from cron import lifecycle_guard
 
     monkeypatch.setattr(lifecycle_guard, "_MAX_LIFECYCLE_SCAN_LINES", 800)
-    paths = [tmp_path / f"s{i}.sh" for i in range(5)]
+    paths = [shlex.quote((tmp_path / f"s{i}.sh").as_posix()) for i in range(5)]
     command = "".join(
         _write(path, "".join(f"echo {i}-{part}-{n}\n" for n in range(50)), ">>")
         for i, path in enumerate(paths) for part in ("a", "b")

@@ -34,7 +34,8 @@ def xdg_home(tmp_path, monkeypatch) -> Path:
     # ~/.local/bin/hermes on the dev machine.
     _set_home(monkeypatch, tmp_path)
     # Keep other modules (including Gateway file locking) on the actual OS.
-    monkeypatch.setattr(lde, "is_supported", lambda: True)
+    if not sys.platform.startswith(("linux", "freebsd", "openbsd", "netbsd")):
+        monkeypatch.setattr(lde, "is_supported", lambda: True)
     return data_home
 
 

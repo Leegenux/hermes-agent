@@ -5,6 +5,7 @@ shares the profile sandbox, and a ``*_ws_*`` copy an older build left behind is 
 
 import os
 import shutil
+import stat
 from pathlib import Path
 
 import pytest
@@ -436,7 +437,7 @@ def test_save_refuses_a_file_outside_the_sessions_workspace(client, sandboxes, p
     assert response.status_code in (400, 403, 404), response.text
     assert (sandboxes["outside"] / "secret.txt").read_text(encoding="utf-8") == "outside note"
     if os.name == "nt":
-        assert (sandboxes["own"] / "escape").is_junction()
+        assert (sandboxes["own"] / "escape").lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
     else:
         assert (sandboxes["own"] / "escape.txt").is_symlink()
     assert (sandboxes["own"] / f"{_ESCAPE}.txt").samefile(sandboxes["outside"] / "secret.txt")
