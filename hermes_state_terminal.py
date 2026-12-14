@@ -139,8 +139,8 @@ def retry_terminal_admission_on_conn(conn, *, epoch, principal_id, session_id, r
     digest = admission_fingerprint(canonical_target=session_id,
         payload={'input': json.loads(_json(payload)), 'intent': intent})
     _epoch(conn, epoch)
-    from hermes_state_mutation_retirement import RETIRED_PREFIX
-    if not conn.execute('SELECT 1 FROM state_meta WHERE key=?', (RETIRED_PREFIX + session_id,)).fetchone():
+    from persistence.sqlite.conversation._store.retirement import retired_in
+    if not retired_in(conn, session_id):
         return None
     saved = conn.execute('SELECT value FROM state_meta WHERE key=?',
                          (identity_key(principal_id, session_id, request_id),)).fetchone()

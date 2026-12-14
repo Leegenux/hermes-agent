@@ -94,7 +94,7 @@ def _retire_admission_workers(conn, row, owner_epoch):
     targets = list({row['target_session_id'], lineage[-1] if lineage else row['target_session_id']})
     scope = f"session_id IN ({','.join('?' * len(targets))}) AND generation=? AND owner_epoch=?"
     # Settlement closes an execution that never wrote execution.finish: its read copies go too.
-    from hermes_state_runtime_workers import compact_terminal_receipts
+    from persistence.sqlite.workers._runtime_workers import compact_terminal_receipts
     for (execution_id,) in conn.execute(f"SELECT execution_id FROM worker_executions WHERE {scope} "
                                         "AND status!='terminal'", (*targets, row['generation'], owner_epoch)).fetchall():
         compact_terminal_receipts(conn, execution_id)
@@ -234,7 +234,7 @@ def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_A
         blocked = conn.execute("SELECT status FROM session_admissions WHERE target_session_id=? AND status IN ('started','unknown')", (session_id,)).fetchall()
         if any(row[0] == 'unknown' for row in blocked):
             raise RuntimeStoreError('unknown_execution')
-        from hermes_state_runtime_workers import worker_states
+        from persistence.sqlite.workers._runtime_workers import worker_states
         workers = worker_states(conn, session_id)
         if 'unknown' in workers:
             raise RuntimeStoreError('unknown_execution')
@@ -471,7 +471,7 @@ def recover_session_inputs(db, *, epoch: int) -> int:
     """Never replay started work. Live worker adoption is a separate explicit operation."""
     def write(conn):
         _epoch(conn, epoch)
-        from hermes_state_runtime_workers import retire_stale_children
+        from persistence.sqlite.workers._runtime_workers import retire_stale_children
         retire_stale_children(conn, epoch)
         conn.execute("UPDATE worker_executions SET status='unknown' WHERE status IN ('registered','running') AND owner_epoch!=?", (epoch,))
         # A steer handed to a lost claim may or may not have reached its agent: never replayed.
@@ -768,7 +768,7 @@ def register_worker_execution(db, *, epoch: int, execution_id: str, session_id: 
             if (old['session_id'], old['generation'], old['kind'], old['owner_epoch'], old['adoption_digest']) != (session_id, generation, kind, epoch, digest):
                 raise RuntimeStoreError('admission_conflict')
             return _worker_public(old)
-        from hermes_state_runtime_workers import runtime_lineage, worker_states
+        from persistence.sqlite.workers._runtime_workers import runtime_lineage, worker_states
         targets = runtime_lineage(conn, session_id)
         if require_idle and any(conn.execute("SELECT 1 FROM session_admissions WHERE target_session_id=? AND status IN ('queued','started','unknown')", (sid,)).fetchone() for sid in targets):
             raise RuntimeStoreError('stale_generation')
@@ -997,7 +997,7 @@ def apply_worker_receipt(db, *, epoch, execution_id, session_id, generation, seq
         if old is not None:
             if old['payload_digest'] != digest:
                 raise RuntimeStoreError('admission_conflict')
-            from hermes_state_runtime_workers import retired_receipt
+            from persistence.sqlite.workers._runtime_workers import retired_receipt
             if retired_receipt(old['result_json']):
                 raise RuntimeStoreError('stale_generation')  # a terminal execution's read copy
             return json.loads(old['result_json'])
@@ -1019,7 +1019,7 @@ def apply_worker_receipt(db, *, epoch, execution_id, session_id, generation, seq
         if changed:
             conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (session_id,))
         if operation == 'execution.finish':
-            from hermes_state_runtime_workers import compact_terminal_receipts
+            from persistence.sqlite.workers._runtime_workers import compact_terminal_receipts
             compact_terminal_receipts(conn, execution_id)
         return result
     return db._execute_write(write, patience_s=db._TRANSCRIPT_WRITE_PATIENCE_S)
