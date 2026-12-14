@@ -27,12 +27,14 @@ from hermes_cli.update_completion import run_completion
 from hermes_cli.update_channel import adopt_retired_channel
 from pm.receipt import accept_worker_receipt as _accept_completion_pm_receipt
 from hermes_cli import update_receipt as _completion_receipt, update_cmd_config as _completion_config
+from hermes_cli import update_timing as _update_timing
 from hermes_cli._old_updater import stop_for_relaunch, stop_historical_updater
 from hermes_cli._early_recovery import git_operation_in_progress, interrupted_pull_marker, is_object_id
 from hermes_cli import update_cmd_commit as _commit
 from hermes_cli import update_cmd_posix_pause as _posix_pause
 from hermes_cli.update_cmd_pause_gate import _checkout_move, _moves_for
 from hermes_cli import update_cmd_check as _check
+from hermes_cli import update_local_patches as _local_patches
 
 # Re-exports: every split-module name stays reachable (and monkeypatchable) as update_cmd.<name>.
 from hermes_cli.update_abort_recovery import (
@@ -700,6 +702,7 @@ def _source_completion_request(opts, plan, snapshot_id, windows_resume, desktop,
         "home": str(get_hermes_home()), "branch": "main", "desktop": desktop,
         "assume_yes": opts.assume_yes, "gateway_mode": gateway_mode,
         "no_gateway_restart": getattr(opts, "no_gateway_restart", False),
+        "verbose": bool(getattr(opts, "verbose", False)),
         "pre_update_version": opts.pre_update_version, "snapshot_id": snapshot_id,
         "sibling_snapshots": deepcopy(_completion_config._LAST_SIBLING_SNAPSHOTS),
         "plan": plan.to_dict() if plan is not None else None,
@@ -741,6 +744,7 @@ def _resume_paused_gateways_at_exit(token: dict | None, request: dict | None) ->
 
 
 def _complete_source_update(request: dict | None) -> None:
+    _local_patches.complete_update(_m().PROJECT_ROOT)
     # Never "Update complete!" while this run's local patches sit unrestored in the stash (#122557).
     unrestored = _unrestored_autostash_notice()
     if request is None:
@@ -754,6 +758,8 @@ def _complete_source_update(request: dict | None) -> None:
         "apply", "skipped" if request.get("completion_message") else "success", mode=request.get("apply_mode", "git"))
     from hermes_cli.update_stage import publish_stage
     publish_stage("Updating dependencies")  # the completion below starts with the dependency sync
+    # Hand the monotonic run clock to the child through its existing request file.
+    request["timing"] = _update_timing.export_state()
     current = _completion_receipt._current.get()
     if current is not None:
         request["receipt"] = deepcopy(current.data)
@@ -767,6 +773,7 @@ def _complete_source_update(request: dict | None) -> None:
         result = run_completion(request)
     except KeyboardInterrupt as interrupt:
         # Ctrl-C after the commit point: the tree is new, so the run is interrupted, never "failed".
+        _update_timing.finish_run("interrupted")
         _completion_receipt.finalize_interrupted_update_receipt("KeyboardInterrupt: interrupted after the code was updated")
         raise SystemExit(130) from interrupt
     except Exception as exc:  # health: allow BLE001 -- after the commit point a lost completion is owed, never a failed update (C3)
@@ -778,6 +785,9 @@ def _complete_source_update(request: dict | None) -> None:
         # without a correlated terminal receipt to non-zero): the same owed tail (review P2).
         result, lost = settle_lost_completion(
             request, result.get("error") or f"the completion process exited {result['exit_code']}"), True
+    # The child's stage marks are the rest of this run's timeline; fold their durations into
+    # this process's final summary (the monotonic total already includes the wait).
+    _update_timing.absorb_receipt(result.get("receipt"))
     _accept_completion_pm_receipt(result.get("pm_receipt"), request["receipt"]["update_id"])
     if result.get("receipt") is not None:
         # The child closed the run: drop the stale pre-child context before anything below can
@@ -1151,6 +1161,13 @@ def _pull_updates(
             elif keep_stash:
                 # --keep-stash (desktop updater): leave edits parked rather than re-apply silently.
                 _m()._park_stashed_changes(auto_stash_ref)
+            elif _local_patches.enabled(_m().PROJECT_ROOT) and _local_patches.changes_manifest(
+                    _m().PROJECT_ROOT, pre_sync_sha or pre_pull_sha, _capture_head_sha(git_cmd, _m().PROJECT_ROOT)):
+                # Preparation verified every local edit belongs to the old manifest. Reapplying
+                # that stash now would overwrite the new manifest's targets before replay.
+                from hermes_cli.update_cmd_stash import _record_stash_disposition
+                print(f"  Keeping previous local patches in {auto_stash_ref} for the manifest transition.")
+                _record_stash_disposition('parked', auto_stash_ref, 'target patch manifest selected', chosen=True)
             else:
                 _m()._restore_stashed_changes(
                     git_cmd, _m().PROJECT_ROOT, auto_stash_ref, prompt_user=prompt_for_restore,
@@ -1362,6 +1379,17 @@ def _prepare_checkout_for_update(
             git_cmd, branch, current_branch, switch_branch=switch_branch,
             _windows_gateway_resume=_windows_gateway_resume)
 
+    # An exact no-move target needs no temporary stash (or later restore prompt).
+    # Do not widen this to ancestors, branch switches or forks: those can still
+    # move the checkout. Return a plan, not from the command, so repair/completion runs.
+    if not is_fork and (release_tag or in_place_update or current_branch == branch):
+        head_sha = _capture_head_sha(git_cmd, _m().PROJECT_ROOT)
+        if head_sha and head_sha == _resolved_commit(git_cmd, target_ref):
+            return _CheckoutPlan(
+                auto_stash_ref=None, commit_count=0, in_place_update=in_place_update,
+                parked_branch_switched=parked_branch_switched, prompt_for_restore=False,
+                switch_block_reason=switch_block_reason, upstream_checked=True)
+
     if not release_tag and not in_place_update and current_branch == "HEAD" != branch:
         print(f"  ⚠ Currently on detached HEAD — switching to {branch} for update...")
         # Before the stash: its refs/stash would contain HEAD until it is dropped.
@@ -1479,6 +1507,7 @@ class _UpdateOptions:
     switch_branch: bool
     discard_local_changes: bool
     no_gateway_restart: bool = False
+    verbose: bool = False
     force: bool = False
 
 
@@ -1501,6 +1530,7 @@ def _resolve_update_options(args, gateway_mode: bool) -> _UpdateOptions:
     # and dependencies but defer the fleet restart so the updater is not killed
     # by its own restart. The pending-restart marker is kept for catch-up.
     no_gateway_restart = bool(getattr(args, "no_gateway_restart", False))
+    verbose = bool(getattr(args, "verbose", False))
 
     # Interactive terminals always stash-and-ask; only non-interactive updates consult
     # updates.non_interactive_local_changes (auto-restore vs discard).
@@ -1514,7 +1544,7 @@ def _resolve_update_options(args, gateway_mode: bool) -> _UpdateOptions:
         pre_update_version=pre_update_version,
         gw_input_fn=gw_input_fn, assume_yes=assume_yes, keep_stash=keep_stash,
         switch_branch=switch_branch, discard_local_changes=discard_local_changes,
-        no_gateway_restart=no_gateway_restart, force=bool(getattr(args, "force", False)))
+        no_gateway_restart=no_gateway_restart, verbose=verbose, force=bool(getattr(args, "force", False)))
 
 
 def _begin_update_receipt_and_plan(args):
@@ -1689,6 +1719,7 @@ def _handle_update_called_process_error(
             _print_called_process_error_tail(e)
         if stop := _completion_receipt.git_error_stop_class(e):
             _record_stop(stop)
+        _update_timing.finish_run("failed")
         _finalize_receipt("failed", 'Update receipt finalize failed: %s')
         sys.exit(1)
 
@@ -1740,6 +1771,8 @@ def _apply_pulled_update(
     post_pull_sha = _verify_head_after_pull(
         git_cmd, branch, movement_baseline, in_place_update=_plan.in_place_update,
         _windows_gateway_resume=_windows_gateway_resume)
+    if post_pull_sha:
+        _update_timing.substep(f"HEAD now {post_pull_sha[:10]}")
 
     if completion_request is not None:
         observed = _capture_head_sha(git_cmd, _m().PROJECT_ROOT) or post_pull_sha
@@ -1773,6 +1806,22 @@ def _update_run_channel(args) -> str:
 
 
 def _cmd_update_impl(args, gateway_mode: bool):
+    """Run the update body and close its timing on every exit, including sys.exit."""
+    outcome, code = "success", 0
+    try:
+        return _cmd_update_impl_body(args, gateway_mode)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        outcome = "success" if code == 0 else "interrupted" if code == 130 else "failed"
+        raise
+    except BaseException as exc:
+        outcome = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
+        raise
+    finally:
+        _update_timing.finish_run(outcome)
+
+
+def _cmd_update_impl_body(args, gateway_mode: bool):
     """Apply the update; the command boundary owns errors, receipts and stdio."""
     # Marks this frame as the CURRENT updater for
     # _old_updater.in_historical_update(); historical on-disk updaters do not
@@ -1809,18 +1858,23 @@ def _cmd_update_impl(args, gateway_mode: bool):
 
     print("☤ Updating Hermes Agent...")
     print()
+    _update_timing.configure(verbose=bool(getattr(opts, "verbose", False)))
+    _update_timing.start_run()
 
+    _update_timing.begin_stage("plan")
     _pre_update_plan = _begin_update_receipt_and_plan(args)
 
     # Backup before any git/file mutation; the snapshot id (None if disabled/failed) feeds
     # the post-update cron-jobs safety net. A deliberate opt-out is recorded as a skip with its
     # reason, not as a failed step (see _record_pre_update_backup_outcome).
+    _update_timing.begin_stage("snapshot")
     pre_update_snapshot_id = _m()._run_pre_update_backup(args)
     _record_pre_update_backup_outcome(args, pre_update_snapshot_id)
     _record_snapshot_stage(args, pre_update_snapshot_id)
     from hermes_cli.update_stage import publish_stage
     publish_stage("Downloading updates")  # a failed backup never stops the update
 
+    _local_patches.prepare_update(_m().PROJECT_ROOT)
     _windows_gateway_resume = _pause_gateways_for_update(opts)
     if _windows_gateway_resume:
         import atexit as _atexit
@@ -1833,6 +1887,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
         or _m()._desktop_dist_exists(desktop_dir)
         or bool(_m()._installed_desktop_apps()))
 
+    _update_timing.begin_stage("apply")
     use_zip_update, git_cmd, is_fork = _prepare_git_command(checkout_move=_moves_for(_windows_gateway_resume))
 
     completion_request = _source_completion_request(
@@ -1844,6 +1899,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
         args, branch, completion_request, git_cmd=None if use_zip_update else git_cmd,
         stop=lambda: _m()._resume_windows_gateways_after_update(_windows_gateway_resume))
     branch = completion_request["branch"]
+    _update_timing.substep(f"target {branch} at {target_ref or 'HEAD'}")
 
     if use_zip_update:
         try:
@@ -1891,6 +1947,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
             fetch_result = subprocess.CompletedProcess([], 0)
         else:
             print("→ Fetching updates...")
+            _update_timing.substep(f"git fetch {target_ref or branch}")
             fetch_result = fetch_with_partial_clone_recovery(
                 lambda gc, a: _git_run(gc, a, network=True), git_cmd, fetch_args, _m().PROJECT_ROOT)
         if fetch_result.returncode != 0:
@@ -1904,6 +1961,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
             sys.exit(1)
 
         _check.fetch_release_tag(git_cmd, _m().PROJECT_ROOT, completion_request)
+        _update_timing.substep(f"fetched {target_ref or branch}")
         current_branch = _current_branch_name(git_cmd, check=True)
         _commit.record_run_start(git_cmd, _m().PROJECT_ROOT)
         held_message = None
@@ -1914,6 +1972,16 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 target_ref = held
                 held_message = f"✓ Holding at this build until a newer {channel} release ships."
         _refuse_before_commit_point(git_cmd, target_ref, _windows_gateway_resume)
+        selected = None
+        if _local_patches.enabled(_m().PROJECT_ROOT):
+            selected = _resolved_commit(git_cmd, target_ref or f"origin/{branch}")
+            try:
+                _local_patches.check_target(_m().PROJECT_ROOT, selected)
+            except (RuntimeError, KeyboardInterrupt):
+                _record_stop("local_patch_preflight_failed")
+                _local_patches.verify_resume(_m().PROJECT_ROOT)
+                _resume_paused_gateways_at_exit(_windows_gateway_resume, completion_request)
+                raise
         _plan = _prepare_checkout_for_update(
             git_cmd, branch, current_branch, is_fork=is_fork, assume_yes=assume_yes,
             gateway_mode=gateway_mode, gw_input_fn=gw_input_fn, switch_branch=opts.switch_branch,
@@ -1929,8 +1997,10 @@ def _cmd_update_impl(args, gateway_mode: bool):
 
         if release_sha:
             print(f"→ Switching to source commit {release_sha[:10]}")
+            _update_timing.substep(f"release commit {release_sha}")
         elif commit_count > 0:
             print(f"→ Found {commit_count} new commit(s)")
+            _update_timing.substep(f"{commit_count} new commit(s) on {branch}")
         elif _plan.switched_without_new_commits:
             print(f"→ Switched the running checkout to {branch} (no new commits to count)")
         else:
@@ -1945,7 +2015,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
             rollback_branch=_plan.rollback_branch,
             sync_upstream=is_fork and branch == "main" and not release_sha, assume_yes=assume_yes,
             in_place_update=_plan.in_place_update, _windows_gateway_resume=_windows_gateway_resume,
-            expected_sha=completion_request.get("expected_sha"))
+            expected_sha=completion_request.get("expected_sha") or selected)
         _apply_pulled_update(
             git_cmd, branch, movement_baseline, _plan,
             _windows_gateway_resume=_windows_gateway_resume, completion_request=completion_request)
