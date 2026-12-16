@@ -1,6 +1,7 @@
 """Tests for search_files zero-match probes and multi-path recovery."""
 
 import json
+import os
 
 import pytest
 
@@ -203,9 +204,14 @@ class TestZeroMatchProbeEngineParity:
         assert "line-oriented" not in (r.warning or "")
 
 
-def _directory_link(link, target):
-    import os
+def _root_lanes(directory):
+    lanes = [directory, pytest.param("link.md", marks=pytest.mark.require_symlinks)]
+    if os.name == "nt":
+        lanes.append(pytest.param("dir-symlink", marks=pytest.mark.require_symlinks))
+    return lanes
 
+
+def _directory_link(link, target):
     if os.name == "nt":
         import _winapi
 
@@ -249,12 +255,14 @@ class TestSymlinkedRootOnTheFilesLane:
         monkeypatch.setattr(ops, "_has_command", only)
 
     @pytest.mark.parametrize("engine", ["find", "rg"])
-    @pytest.mark.parametrize("lane", ["linkdir", pytest.param("link.md", marks=pytest.mark.require_symlinks)])
+    @pytest.mark.parametrize("lane", _root_lanes("linkdir"))
     def test_symlinked_root_lists_the_target_files(self, linked, monkeypatch, engine, lane):
         from tools.file_tools import _get_file_ops
 
         if lane == "link.md":
             (linked / lane).symlink_to(linked / "target" / "real.md")
+        elif lane == "dir-symlink":
+            (linked / lane).symlink_to(linked / "target", target_is_directory=True)
         ops = _get_file_ops(task_id=f"t-symlink-files-{engine}-{lane.replace('.', '-')}")
         if not ops._has_command(engine):
             pytest.skip(f"{engine} not installed")
@@ -279,7 +287,7 @@ class TestSymlinkedRootOnTheFilesLane:
             assert nothing.error is None and nothing.total_count == 0, (
                 f"an empty root ({root}) answered {nothing.total_count} file(s): {nothing.files!r}")
 
-    @pytest.mark.parametrize("root", ["dirlink", pytest.param("link.md", marks=pytest.mark.require_symlinks)])
+    @pytest.mark.parametrize("root", _root_lanes("dirlink"))
     def test_symlinked_content_root_under_a_dot_dir_matches_on_the_grep_lane(self, tmp_path, monkeypatch, root):
         """The pruned grep lane (root under a dot-dir) must search through a symlinked
         root instead of answering a silent zero (#116270).
@@ -295,6 +303,8 @@ class TestSymlinkedRootOnTheFilesLane:
         (hidden / "real" / "f.md").write_text("NEEDLE\n")
         if root == "link.md":
             (hidden / root).symlink_to(hidden / "real" / "f.md")
+        elif root == "dir-symlink":
+            (hidden / root).symlink_to(hidden / "real", target_is_directory=True)
         else:
             _directory_link(hidden / root, hidden / "real")
 
