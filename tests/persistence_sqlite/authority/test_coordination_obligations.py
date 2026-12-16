@@ -193,13 +193,24 @@ def test_a_new_writer_connection_runs_the_table_step_again(backend, scope_a):
     store = backend.open(scope_a)
     store.coordination.record_delivery_obligation(obligation_id="a", session_key="k", platform="telegram", chat_id="1",
                                                   thread_id=None, content="x", owner=LIVE)
-    with sqlite3.connect(store_for(scope_a)) as conn:
-        conn.execute("DROP TABLE delivery_obligations")
-    conn.close()
-    holder = store.holder()
-    with holder._lock:
-        holder._close_connection_quietly(holder._conn)
-        holder._conn = None
-    store.coordination.record_delivery_obligation(obligation_id="b", session_key="k", platform="telegram", chat_id="1",
-                                                  thread_id=None, content="y", owner=LIVE)
+    # Keep the second connection open so the writer swap cannot remove the
+    # last WAL handles. Exercise the per-connection step on the SAME holder.
+    from contextlib import closing
+    from persistence.sqlite._state import lockguard
+
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        with conn:
+            conn.execute("DROP TABLE delivery_obligations")
+        holder = store.holder()
+        with holder._lock:
+            previous = holder._conn
+            assert previous is not None
+            mode = previous.execute("PRAGMA journal_mode").fetchone()[0]
+            lockguard.release(holder._wal_lock_guard)
+            holder._close_connection_quietly(previous)
+            holder._conn = None
+        store.coordination.record_delivery_obligation(obligation_id="b", session_key="k", platform="telegram", chat_id="1",
+                                                      thread_id=None, content="y", owner=LIVE)
+        assert store.holder() is holder and holder._conn is not None and holder._conn is not previous
+        assert holder._conn.execute("PRAGMA journal_mode").fetchone()[0] == mode
     assert store.coordination.list_obligation_owners() == {RecordedOwner(pid=LIVE.pid, started_at=LIVE.started_at)}
