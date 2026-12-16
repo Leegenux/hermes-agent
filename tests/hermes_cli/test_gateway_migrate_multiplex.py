@@ -23,6 +23,19 @@ _REAL_SERVICE_OP = gm._service_op
 
 
 @pytest.fixture
+def unix_accounts(monkeypatch):
+    """Supply the account database used by systemd fixtures on Windows."""
+    if os.name != 'nt':
+        return
+    import sys
+
+    users = {'root': SimpleNamespace(pw_uid=0, pw_gid=0, pw_dir='/root')}
+    groups = {0: SimpleNamespace(gr_name='root')}
+    monkeypatch.setitem(sys.modules, 'pwd', SimpleNamespace(getpwnam=users.__getitem__))
+    monkeypatch.setitem(sys.modules, 'grp', SimpleNamespace(getgrgid=groups.__getitem__))
+
+
+@pytest.fixture
 def fleet(tmp_path, monkeypatch):
     """default + coder + ops; both secondaries run a 'live' standalone gateway with a systemd unit."""
     root = tmp_path / "hermes"
@@ -102,6 +115,7 @@ def fleet(tmp_path, monkeypatch):
     from hermes_cli import gateway as gw
     from hermes_cli import gateway_migrate_guards as guards
     monkeypatch.setattr(guards, "_pid_uid", lambda pid: root.stat().st_uid if pid in state.pids.values() else None)
+    monkeypatch.setattr(gw, "_SYSTEM_UNIT_DIR", tmp_path / "system-units")
     _unit_path = gw.get_systemd_unit_path
     monkeypatch.setattr(gw, "get_systemd_unit_path", lambda system=False: _unit_path(system=True) if system
                         else tmp_path / "user-units" / f"{gw.get_service_name()}.service")
@@ -435,6 +449,28 @@ def test_update_hook_never_touches_single_profile_or_already_multiplexed(fleet, 
     assert capsys.readouterr().out == "" and _config_flag(fleet.root) is None
 
 
+@pytest.mark.platforms('windows')
+def test_masked_unit_opt_out_with_simulated_systemd_link(fleet, capsys, monkeypatch, tmp_path):
+    from hermes_cli import gateway as gw, gateway_migrate_guards as guards
+
+    # Windows has no /dev/null link. Simulate only the two filesystem observations.
+    class MaskedUnit(type(tmp_path)):
+        def is_symlink(self):
+            return True
+
+    unit = MaskedUnit(tmp_path / 'hermes-gateway.service')
+    monkeypatch.setattr(gw, 'get_systemd_unit_path', lambda system=False: tmp_path / 'none' if system else unit)
+    realpath = os.path.realpath
+    monkeypatch.setattr(os.path, 'realpath', lambda p, **kw: os.devnull if p is unit else realpath(p, **kw))
+    assert guards.masked_default_unit(fleet.root) == unit
+    fleet.services['default'] = ('systemd', False)
+    gm.maybe_auto_migrate_after_update()
+    out = capsys.readouterr().out
+    assert 'masked' in out and 'refused' not in out and gm.MIGRATE_COMMAND in out
+    assert fleet.ops == [] and _config_flag(fleet.root) is None
+
+
+@pytest.mark.platforms('posix')
 def test_update_hook_reads_a_masked_default_unit_as_an_opt_out(fleet, capsys, monkeypatch, tmp_path):
     """`systemctl mask hermes-gateway` is the operator's "never start this": no refusal, no change (#139324)."""
     from hermes_cli import gateway as gw
@@ -740,6 +776,7 @@ def test_every_installed_unit_of_a_secondary_is_removed_and_recorded(fleet, caps
     assert "more than one installed service" in capsys.readouterr().out and fleet.ops == []
 
 
+@pytest.mark.usefixtures('unix_accounts')
 def test_unresolvable_system_unit_user_is_unknown_principal_not_directory_owner(fleet, tmp_path, monkeypatch, capsys):
     """A system unit pinned to a User= this host cannot resolve: the principal is unknown, never the
     profile directory's owner, and unknown blocks the unattended path."""
@@ -858,6 +895,7 @@ def test_failure_anywhere_in_the_destructive_phase_restores_the_removed_secondar
     assert not after.blocked and after.eligible_for_migration()
 
 
+@pytest.mark.usefixtures('unix_accounts')
 def test_known_bringup_refusal_is_rejected_before_any_secondary_is_touched(fleet, monkeypatch, capsys):
     """A system-unit fleet with no recorded User= run by root is the #110850 refusal: known from the plan,
     so it is refused before a working gateway is stopped rather than discovered and rolled back."""
@@ -874,6 +912,7 @@ def test_known_bringup_refusal_is_rejected_before_any_secondary_is_touched(fleet
     assert fleet.ops == [] and _config_flag(fleet.root) is None and not (fleet.root / gm.MANIFEST_NAME).exists()
 
 
+@pytest.mark.usefixtures('unix_accounts')
 def test_unknown_default_system_principal_blocks_the_update_hook(fleet, tmp_path, monkeypatch, capsys):
     """Mirror of the unknown-secondary case: the default's system unit names a User= this host cannot
     resolve while both secondaries are known root system units. Folding INTO an unidentifiable
