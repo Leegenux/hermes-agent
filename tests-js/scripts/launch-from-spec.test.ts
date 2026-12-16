@@ -35,7 +35,9 @@ test('the update window carries Hermes connection state without cloning Chromium
   fs.writeFileSync(path.join(userData, 'Local State'), 'chromium-owned\n')
 
   for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
-    fs.symlinkSync(path.join(root, `${name}-target`), path.join(userData, name))
+    const target = path.join(root, `${name}-target`)
+    if (process.platform === 'win32') fs.mkdirSync(target)
+    fs.symlinkSync(target, path.join(userData, name), process.platform === 'win32' ? 'junction' : 'file')
   }
 
   const captured = {

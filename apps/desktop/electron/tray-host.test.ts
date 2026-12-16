@@ -1,11 +1,14 @@
 import { EventEmitter } from 'node:events'
 
-import { expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 const createClient = vi.hoisted(() => vi.fn())
 vi.mock('dbus-native', () => ({ createClient }))
 
 import { watchLinuxTrayHost } from './tray-host'
+
+beforeEach(() => vi.stubEnv('DBUS_SESSION_BUS_ADDRESS', 'unix:path=/test-dbus/bus'))
+afterEach(() => vi.unstubAllEnvs())
 
 function bus(hostRegistered: boolean) {
   const connection = Object.assign(new EventEmitter(), { stream: { destroy: vi.fn() } })
