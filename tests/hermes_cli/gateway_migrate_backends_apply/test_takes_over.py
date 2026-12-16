@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import os
-import stat
 from subprocess import CompletedProcess
 
 import pytest
@@ -96,7 +95,7 @@ def _legacy_host(home, tmp_path, **unit):
     return host, path
 
 
-def test_a_legacy_unit_is_replaced_and_its_environment_kept(home, tmp_path, capsys):
+def test_a_legacy_unit_is_replaced_and_its_environment_kept(home, tmp_path, capsys, creation_mode):
     host, path = _legacy_host(home, tmp_path)
 
     code, out = _plan(host, capsys)
@@ -111,7 +110,7 @@ def test_a_legacy_unit_is_replaced_and_its_environment_kept(home, tmp_path, caps
     assert open(dropin, encoding="utf-8").read().splitlines()[1:] == host.legacy_env
     (rec,) = m["legacy_units"]
     assert open(rec["backup"], encoding="utf-8").read() == path.read_text(encoding="utf-8")
-    assert stat.S_IMODE(os.stat(rec["backup"]).st_mode) == 0o600
+    assert creation_mode(rec["backup"]) == 0o600
 
 
 def test_restore_puts_the_legacy_unit_back_and_removes_the_kept_environment(home, tmp_path, capsys):

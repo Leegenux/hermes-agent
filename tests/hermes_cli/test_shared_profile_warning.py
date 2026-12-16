@@ -8,10 +8,18 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
+import psutil
 import pytest
 
 from hermes_cli import process_identity
 from hermes_constants import hermes_home_key
+
+
+def _registered_process(child, ready):
+    # On Windows the venv launcher can own a separate Python interpreter.
+    process = psutil.Process(int(ready))
+    assert process.pid == child.pid or (sys.platform == 'win32' and process.ppid() == child.pid)
+    return process
 
 
 @pytest.fixture
@@ -33,7 +41,8 @@ import sys
 from pathlib import Path
 from hermes_cli.process_identity import register_self
 assert register_self('serve', project_root=Path(sys.argv[1]))
-print('ready', flush=True)
+import os
+print('ready', os.getpid(), flush=True)
 sys.stdin.readline()
 """
     child = subprocess.Popen(
@@ -42,8 +51,9 @@ sys.stdin.readline()
         text=True,
     )
     try:
-        assert child.stdout.readline().strip() == "ready"
-        yield child
+        marker, pid = child.stdout.readline().split()
+        assert marker == "ready"
+        yield _registered_process(child, pid)
     finally:
         child.communicate("exit\n", timeout=15)
         assert child.returncode == 0
@@ -88,7 +98,8 @@ _startup_fast.project_root_str = lambda: sys.argv[1]
 import cli
 
 def terminal_boundary(self):
-    print('cli-ready', flush=True)
+    import os
+    print('cli-ready', os.getpid(), flush=True)
     sys.stdin.readline()
 
 cli.HermesCLI.run = terminal_boundary
@@ -104,11 +115,11 @@ cli.main(model='test-model', provider='openai', api_key='test-only',
     try:
         assert child.stdout is not None and child.stderr is not None
         for line in child.stdout:
-            if line.strip() == "cli-ready":
+            if line.strip().startswith("cli-ready "):
                 break
         else:
             raise AssertionError(child.stderr.read())
-        yield child, output
+        yield _registered_process(child, line.split()[1]), output
     finally:
         _, output["stderr"] = child.communicate("exit\n", timeout=15)
         assert child.returncode == 0, output["stderr"]
@@ -140,7 +151,7 @@ def test_cli_entrypoint_registers_and_warns_once_for_live_shared_home(homes, tmp
                 plan = UpdatePlan()
                 _collect_ledger_runtimes(plan, set())
                 assert plan.runtimes == []
-                assert child.poll() is None
+                assert child.is_running()
         assert output["stderr"].count("Another Hermes installation") == 1
         assert shared_profile_warning(project_root=stable) == ""
 

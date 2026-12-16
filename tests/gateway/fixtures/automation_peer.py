@@ -2,7 +2,6 @@
 import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import os
 from pathlib import Path
 import shlex
 import sqlite3
@@ -13,6 +12,7 @@ import time
 
 import websockets
 from tests.gateway.test_normal_runtime_boot import control
+from tests.gateway.fixtures.automation_env import automation_env
 from tests.waiting import async_wait_until
 from local_recovery_probe import websocket, rpc
 
@@ -32,7 +32,8 @@ class Model(BaseHTTPRequestHandler):
             self.server.release.wait(120)
         message = {'role': 'assistant', 'content': 'AUTOMATION_ACK'}
         if 'SPAWN_AUTOMATION' in str(last) and messages[-1]['role'] != 'tool':
-            code = ('import pathlib,time; p=pathlib.Path(' + repr(str(self.server.gate)) + '); '
+            # Git Bash consumes a layer of backslashes in the inline Python literal.
+            code = ('import pathlib,time; p=pathlib.Path(' + repr(self.server.gate.as_posix()) + '); '
                     '\nwhile not p.exists(): time.sleep(.02)\nprint("REAL_TERMINAL_COMPLETION",flush=True)')
             command = shlex.join([sys.executable, '-c', code])
             message = {'role': 'assistant', 'content': None, 'tool_calls': [{'id': 'terminal-spawn',
@@ -119,8 +120,8 @@ async def probe(root, base, mode):
                 'approvals': {'mode': 'off'},
                 'auxiliary': {'title_generation': {'enabled': False}}}
             (home / 'config.yaml').write_text(json.dumps(cfg))
-            env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED') if k in os.environ}
-            env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
+            env = automation_env(root, user, home)
+            env.update(
                 OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1',
                 GATEWAY_RELAY_URL=f'ws://127.0.0.1:{relay.sockets[0].getsockname()[1]}/relay',
                 GATEWAY_RELAY_PLATFORMS='telegram', GATEWAY_RELAY_BOT_IDS='{"telegram":"fixture-bot"}',

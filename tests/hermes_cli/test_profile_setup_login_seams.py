@@ -11,7 +11,9 @@ Accounts card and a ``hermes model`` step; core drives them with no provider-spe
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import sys
+import tempfile
 import threading
 import time
 
@@ -19,7 +21,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from hermes_cli.web_server import _SESSION_TOKEN, app
+from tests.providers import test_provider_snapshot_reclaim
 from tests.waiting import wait_until
+
+loader = test_provider_snapshot_reclaim.loader
 
 client = TestClient(app)
 HEADERS = {"X-Hermes-Session-Token": _SESSION_TOKEN}
@@ -73,9 +78,19 @@ def _rediscover() -> None:
 
 
 @pytest.fixture
-def acme(tmp_path, monkeypatch):
+def provider_workspace(tmp_path):
+    # Reload stages an owned copy several directories below the profile root.
+    if sys.platform != 'win32':
+        yield tmp_path
+        return
+    with tempfile.TemporaryDirectory(prefix='login-') as directory:
+        yield Path(directory).resolve()
+
+
+@pytest.fixture
+def acme(provider_workspace, loader, monkeypatch):
     """Install the fixture plugin into profile ``coder`` only; return (coder home, log reader)."""
-    root = tmp_path / "hermes"
+    root = provider_workspace / "hermes"
     coder = root / "profiles" / "coder"
     plugin_dir = coder / "plugins" / "model-providers" / NAME
     plugin_dir.mkdir(parents=True)
@@ -83,7 +98,7 @@ def acme(tmp_path, monkeypatch):
     (plugin_dir / "plugin.yaml").write_text(
         f"name: {NAME}\nkind: model-provider\nversion: 0.0.1\ndescription: device login seam fixture\n")
     (plugin_dir / "__init__.py").write_text(_PLUGIN_SOURCE)
-    log = tmp_path / "acme.jsonl"
+    log = provider_workspace / "acme.jsonl"
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setenv("ACME_DEVICE_LOG", str(log))
     _rediscover()

@@ -52,6 +52,8 @@ def _auth_json(plane: StubPlane, *, expired: bool) -> dict:
 
 
 def _run(args, env):
+    if sys.platform == "win32":
+        env = dict(env, USERPROFILE=env["HOME"], SYSTEMROOT=os.environ["SYSTEMROOT"])
     try:
         return subprocess.run(args, cwd=REPO, env=env, capture_output=True, text=True, timeout=HARD_TIMEOUT_S,
                               stdin=subprocess.DEVNULL, check=False)

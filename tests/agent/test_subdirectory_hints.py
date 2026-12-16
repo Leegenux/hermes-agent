@@ -370,6 +370,7 @@ class TestSymlinkedHintTargets:
     """A hint file's resolved target must stay inside the working tree and off
     the read deny-list; the link's in-tree name does not sanitize its target (#116429)."""
 
+    @pytest.mark.require_symlinks
     def test_escaping_or_denied_symlink_is_never_injected(self, tmp_path):
         outside = tmp_path / "outside"
         outside.mkdir()
@@ -393,8 +394,8 @@ class TestSymlinkedHintTargets:
         assert SubdirectoryHintTracker(working_dir=str(workspace)).check_tool_call(
             "terminal", {"command": f"cd {sub}"}) is None
 
-    def test_in_tree_hint_files_still_load(self, tmp_path):
-        """A plain hint file and a symlink whose target stays inside the tree keep working."""
+    @pytest.mark.require_symlinks
+    def test_in_tree_symlink_still_loads(self, tmp_path):
         workspace = tmp_path / "workspace"
         docs = workspace / "docs"
         docs.mkdir(parents=True)
@@ -402,13 +403,17 @@ class TestSymlinkedHintTargets:
         linked = workspace / "linked"
         linked.mkdir()
         (linked / "AGENTS.md").symlink_to(docs / "AGENTS.md")
-        plain = workspace / "plain"
-        plain.mkdir()
-        (plain / "AGENTS.md").write_text("Legit subdirectory rules", encoding="utf-8")
-
         tracker = SubdirectoryHintTracker(working_dir=str(workspace))
         result = tracker.check_tool_call("read_file", {"path": str(linked / "f.py")})
         assert result is not None and "Shared in-tree instructions" in result
+
+    def test_in_tree_hint_files_still_load(self, tmp_path):
+        workspace = tmp_path / "workspace"
+        plain = workspace / "plain"
+        plain.mkdir(parents=True)
+        (plain / "AGENTS.md").write_text("Legit subdirectory rules", encoding="utf-8")
+
+        tracker = SubdirectoryHintTracker(working_dir=str(workspace))
         result = tracker.check_tool_call("read_file", {"path": str(plain / "f.py")})
         assert result is not None and "Legit subdirectory rules" in result
 
@@ -422,6 +427,7 @@ class TestHomeWorkingDirGuard:
     def home_tree(self, tmp_path, monkeypatch):
         """A fake $HOME holding unrelated hint files across its subtree."""
         monkeypatch.setenv("HOME", str(tmp_path))  # Path.home() reads os.environ on macOS fallback
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         for rel in ("notes/AGENTS.md", ".hermes/AGENTS.md", ".hermes/skills/s1/AGENTS.md",
                     "projects/whatever/CLAUDE.md"):
             p = tmp_path / rel

@@ -574,11 +574,13 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
                 and not os.path.isdir(os.path.dirname(self.baseFilename))):
             self.skipped_missing_dir = True
             return
+        self._emit_failed = False
         super().emit(record)
         # A record actually reached the file: only now has the destination recovered. Resetting
         # in _open() is wrong — open() succeeds on a device whose write/flush still raise EIO,
         # which re-armed the report and printed the path once per record.
-        if self.stream is not None:
+        # On Windows the concurrent handler closes the stream even on success.
+        if not self._emit_failed and (self.stream is not None or hasattr(self, 'do_write')):
             self._unavailable_reported = False
 
     def handleError(self, record: logging.LogRecord) -> None:
@@ -589,7 +591,16 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
         captures into chat output). Silencing is not silent: warn once through the
         logging system so a wedged lock is visible in the logs instead of a black hole.
         """
+        self._emit_failed = True
         exc = sys.exc_info()[1]
+        # CLH opens the lock file before acquisition. Its unlock path closes
+        # only successfully acquired locks, even with keep_file_open=False.
+        lock_stream = getattr(self, 'stream_lock', None)
+        if (lock_stream is not None and not getattr(self, 'is_locked', True)
+                and not getattr(self, '_actual_keep_lock_file_open', True)):
+            _quietly(lock_stream.close)
+            if lock_stream.closed:
+                self.stream_lock = None
         if _is_windows_concurrent_log_lock_timeout(exc):
             _warn_windows_lock_timeout_once()
             return
@@ -637,7 +648,7 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
 
 
 def _new_file_handler(
-    path: Path, *, level: int, max_bytes: int, backup_count: int, formatter
+    path: Path, *, level: int, max_bytes: int, backup_count: int, formatter, removable: bool = False
 ) -> _ManagedRotatingFileHandler:
     """Create the ``logs/`` directory and a configured ``_ManagedRotatingFileHandler``."""
     mkdir_under_hermes_home(path.parent)
@@ -645,8 +656,11 @@ def _new_file_handler(
         # stdlib fallback: no rollover, or the file pins at the size threshold
         # and every emit re-triggers the WinError 32 rename failure (#44873).
         max_bytes, backup_count = 0, 0
+    # A routed profile can disappear between records. Release its Windows lock
+    # file after each write so a separate profile-delete process can remove it.
+    options = {'keep_file_open': False} if removable and sys.platform == 'win32' and not _WINDOWS_CLH_FALLBACK else {}
     handler = _ManagedRotatingFileHandler(
-        str(path), maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8"
+        str(path), maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8", **options
     )
     handler.setLevel(level)
     handler.setFormatter(formatter)
@@ -732,7 +746,7 @@ class _ProfileRoutingFileHandler(logging.Handler):
         # either router lock here deadlocked the QueueListener against ``dictConfig`` (T23).
         built = _new_file_handler(
             home / "logs" / self._filename, level=self.level, max_bytes=self._max_bytes,
-            backup_count=self._backup_count, formatter=self.formatter,
+            backup_count=self._backup_count, formatter=self.formatter, removable=home != self._default_home,
         )
         built._skip_write_when_dir_missing = home != self._default_home
         built._never_reopen_after_close = True
@@ -1028,6 +1042,11 @@ def _add_rotating_handler(
             resolved.parent.parent == existing._default_home or resolved.parent.parent in existing._profile_homes
         ):
             return
+    routers = [h for h in _queued_file_handlers if isinstance(h, _ProfileRoutingFileHandler)]
+    # A component first requested by a secondary profile shares the original
+    # default home. The router derives that home from its initial file path.
+    if routers and resolved.parent.parent in routers[0]._profile_homes:
+        path = routers[0]._default_home / 'logs' / resolved.name
     handler = _new_file_handler(
         path, level=level, max_bytes=max_bytes, backup_count=backup_count, formatter=formatter,
     )
@@ -1035,7 +1054,6 @@ def _add_rotating_handler(
         handler.addFilter(log_filter)
     # Routing already on (a second home adopted earlier): a component log added now —
     # ``mode="gateway"`` after the fact — must route too, or it takes every home's records.
-    routers = [h for h in _queued_file_handlers if isinstance(h, _ProfileRoutingFileHandler)]
     if routers:
         homes: set[Path] = set()
         for router in routers:
