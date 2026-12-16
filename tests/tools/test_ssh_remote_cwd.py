@@ -6,7 +6,8 @@ remote machine does not have (writes fail, ``cd`` exits 126).
 """
 
 import os
-from pathlib import Path
+import posixpath
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -17,7 +18,7 @@ import tools.file_tools_write_guards as write_guards
 from tools import terminal_tool
 from tools import file_tools
 from tools.file_tools_write_guards import _check_sensitive_path
-from hermes_cli._startup_fast import project_root_str
+from hermes_cli import _startup_fast
 from tools import terminal_tool_config
 from tools.terminal_tool_config import coerce_ssh_remote_cwd
 
@@ -75,15 +76,30 @@ def test_ssh_cwd_never_names_the_host_subprocess_home(cwd, env_type, expected):
         assert coerce_ssh_remote_cwd(cwd, env_type) == expected
 
 
+def _image_path(path):
+    # The simulated Linux image has POSIX paths. Its files live on the test drive.
+    return Path(path).as_posix().removeprefix(Path(path).drive)
+
+
 @pytest.fixture
 def image_home(tmp_path, monkeypatch):
     """The official image: HOME and HERMES_HOME are both the data dir, its ``home`` is the subprocess HOME."""
-    root = os.path.join(os.path.realpath(tmp_path), "data")
+    if os.name == "nt":
+        import hermes_constants
+        from tools import delegate_tool_progress
+
+        monkeypatch.chdir(tmp_path)  # drive-rooted fixture paths use the temp drive
+        get_root = hermes_constants.get_default_hermes_root
+        monkeypatch.setattr(hermes_constants, "get_default_hermes_root",
+                            lambda **kw: PurePosixPath(_image_path(get_root(**kw))))
+        monkeypatch.setattr(_startup_fast, "project_root_str", lambda: "/opt/hermes")
+        monkeypatch.setattr(delegate_tool_progress, "os", SimpleNamespace(path=posixpath))
+    root = _image_path(tmp_path.resolve() / "data")
     os.makedirs(os.path.join(root, "home"))
     monkeypatch.setattr("hermes_constants.is_container", lambda: True)
-    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: Path(root))
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: PurePosixPath(root))
     monkeypatch.setattr("hermes_constants.get_real_home", lambda env=None: root)
-    monkeypatch.setattr("hermes_constants.get_subprocess_home", lambda env=None: os.path.join(root, "home"))
+    monkeypatch.setattr("hermes_constants.get_subprocess_home", lambda env=None: posixpath.join(root, "home"))
     terminal_tool_config._launch_dirs.cache_clear()
     yield root
     terminal_tool_config._launch_dirs.cache_clear()
@@ -98,7 +114,7 @@ def test_ssh_cwd_rewrites_the_image_hermes_home(image_home):
     assert coerce_ssh_remote_cwd(f"{root}/home/proj", "ssh") == "~/proj"
     assert coerce_ssh_remote_cwd(f"{root}/homework", "ssh") == f"{root}/homework"
     assert coerce_ssh_remote_cwd(f"{root}/proj", "ssh") == f"{root}/proj"
-    assert coerce_ssh_remote_cwd(project_root_str(), "ssh") == "~"
+    assert coerce_ssh_remote_cwd(_startup_fast.project_root_str(), "ssh") == "~"
     assert coerce_ssh_remote_cwd(root, "docker") == root
     assert coerce_ssh_remote_cwd("/srv/\x00bad", "ssh") == "/srv/\x00bad"
     assert terminal_tool._resolve_command_cwd(workdir=root, default_cwd="~", env_type="ssh") == "~"
@@ -115,9 +131,13 @@ def test_ssh_cwd_keeps_relative_and_symlinked_paths(image_home, tmp_path, monkey
     """Only the exact spelling of a launch dir is rewritten: a symlink on this machine, or the process cwd,
     says nothing about the SSH target."""
     alias = tmp_path / "alias"
-    alias.symlink_to(image_home)
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(Path(image_home).resolve()), str(alias))
+    else:
+        alias.symlink_to(image_home)
     monkeypatch.chdir(image_home)
-    assert coerce_ssh_remote_cwd(str(alias), "ssh") == str(alias)
+    assert coerce_ssh_remote_cwd(_image_path(alias), "ssh") == _image_path(alias)
     assert coerce_ssh_remote_cwd(".", "ssh") == "."
     assert coerce_ssh_remote_cwd("home", "ssh") == "home"
 
@@ -146,10 +166,10 @@ def test_files_pane_maps_a_named_profiles_dirs_in_its_own_scope(image_home, monk
     from hermes_cli import ssh_workspace_fs
     from hermes_cli.web_routers import files as file_routes
 
-    profile = os.path.join(image_home, "profiles", "work")
+    profile = posixpath.join(image_home, "profiles", "work")
     os.makedirs(os.path.join(profile, "home"))
     monkeypatch.setattr("hermes_constants.get_hermes_home",
-                        lambda: Path(hermes_constants.get_hermes_home_override() or image_home))
+                        lambda: PurePosixPath(_image_path(hermes_constants.get_hermes_home_override() or image_home)))
 
     @contextmanager
     def scope(_name):
@@ -177,10 +197,10 @@ def test_ssh_cwd_rewrites_the_hermes_home_without_a_subprocess_home(image_home, 
 
 
 def test_ssh_cwd_rewrites_the_root_under_a_named_profile(image_home, monkeypatch):
-    profile = os.path.join(image_home, "profiles", "work")
+    profile = posixpath.join(image_home, "profiles", "work")
     os.makedirs(os.path.join(profile, "home"))
-    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: Path(profile))
-    monkeypatch.setattr("hermes_constants.get_subprocess_home", lambda env=None: os.path.join(profile, "home"))
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: PurePosixPath(profile))
+    monkeypatch.setattr("hermes_constants.get_subprocess_home", lambda env=None: posixpath.join(profile, "home"))
     for launch in (image_home, f"{image_home}/home", profile, f"{profile}/home"):
         assert coerce_ssh_remote_cwd(launch, "ssh") == "~"
     assert coerce_ssh_remote_cwd(f"{image_home}/proj", "ssh") == f"{image_home}/proj"
@@ -193,7 +213,7 @@ def test_ssh_cwd_keeps_the_hermes_home_on_a_host(image_home, monkeypatch):
 
 
 def test_ssh_child_workspace_skips_the_hermes_home(image_home, tmp_path, monkeypatch):
-    under_sub = os.path.join(image_home, "home", "x")
+    under_sub = posixpath.join(image_home, "home", "x")
     os.mkdir(under_sub)
     project = tmp_path / "proj"
     project.mkdir()
@@ -207,8 +227,8 @@ def test_ssh_child_workspace_skips_the_hermes_home(image_home, tmp_path, monkeyp
     )
     assert _resolve_workspace_hint(parent) is None
 
-    parent.cwd = str(project)
-    assert _resolve_workspace_hint(parent) == os.path.abspath(project)
+    parent.cwd = _image_path(project)
+    assert _resolve_workspace_hint(parent) == _image_path(project)
 
 
 def test_local_child_workspace_keeps_the_process_directory(image_home, monkeypatch):
@@ -248,5 +268,5 @@ def test_ssh_child_workspace_keeps_an_absolute_session_cwd(image_home, tmp_path,
     monkeypatch.setenv("TERMINAL_CWD", "project")
     from tools.delegate_tool_progress import _resolve_workspace_hint
 
-    parent = SimpleNamespace(_subdirectory_hints=None, session_cwd=str(project), terminal_cwd=None, cwd=None)
-    assert _resolve_workspace_hint(parent) == str(project)
+    parent = SimpleNamespace(_subdirectory_hints=None, session_cwd=_image_path(project), terminal_cwd=None, cwd=None)
+    assert _resolve_workspace_hint(parent) == _image_path(project)
