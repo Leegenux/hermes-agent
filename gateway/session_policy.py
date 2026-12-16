@@ -703,6 +703,15 @@ def _resolve_toolsets(params, config, source, safe_mode, coding_posture=False, b
     if explicit is not None:
         from toolsets import TOOLSETS, resolve_toolset
         requested = {t for name in explicit for t in resolve_toolset(name)}
+        # A bare MCP alias merges with its namesake built-in. Preserve the server-only
+        # spelling when the pick did not also request the built-in tools.
+        for name in explicit:
+            if name.startswith('mcp-') and name not in configured:
+                bare = name[4:]
+                if (bare in enabled_servers and bare in enabled and bare in TOOLSETS
+                        and not set(resolve_toolset(bare, include_registry=False)) <= requested):
+                    enabled.remove(bare)
+                    enabled.add(name)
         dropped = _unnamed_extension_toolsets(explicit, requested, config) & enabled
         enabled -= dropped
         # ``hermes-api-server`` expands into built-in names; keep one an MCP server or plugin shares (``web``) when
@@ -741,7 +750,9 @@ def _unnamed_extension_toolsets(explicit, requested, config):
     from toolsets import TOOLSETS, resolve_toolset
     configured = config.get('mcp_servers') if isinstance(config.get('mcp_servers'), dict) else {}
     named = set(explicit) | {n[4:] for n in explicit if n.startswith('mcp-') and n not in configured}
-    plugin_keys = _get_plugin_toolset_keys()
+    # Platform recovery adds the built-in messaging tools even to a narrow pick. Keep them
+    # only when named or covered by the requested composite, just like plugin toolsets.
+    plugin_keys = _get_plugin_toolset_keys() | {'agent_messaging'}
     # A plugin key may share a built-in name (``coding``); a composite pick like ``hermes-cli`` covers it only
     # when every tool it resolves to is already in the pick, otherwise the name alone would smuggle tools in.
     covered = {k for k in plugin_keys & set(TOOLSETS) if set(resolve_toolset(k)) <= requested}
