@@ -15,9 +15,25 @@ Hermes-owned prefix is compared, the shell tail is not.
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 import re
 
 from hermes_cli import gateway as gateway_cli
+
+
+def _plist_home(monkeypatch, tmp_path):
+    home = tmp_path / "hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    if os.name == "nt":
+        # A drive colon would be another launchd PATH separator. Keep the real store on disk.
+        monkeypatch.chdir(tmp_path)
+        home = Path("hermes")
+        # A checkout's node_modules/.bin can also inject a drive colon into the prefix.
+        monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", tmp_path)
+        monkeypatch.setattr(gateway_cli, "get_hermes_home", lambda: home)
+    return home
 
 
 def _seed_managed_node(home, version: str) -> str:
@@ -33,7 +49,7 @@ def _seed_managed_node(home, version: str) -> str:
     node_dir.mkdir(parents=True)
     facts = {
         "schema": 1,
-        "packages": {"node": {"entry": entry, "version": version, "env": {"PATH": [f"{{{{store}}}}/{entry}"]}}},
+        "packages": {"node": {"entry": entry, "version": version, "env": {"PATH": [os.path.join("{{store}}", entry)]}}},
     }
     (store / "facts.json").write_text(json.dumps(facts), encoding="utf-8")
     return str(node_dir)
@@ -49,9 +65,7 @@ def _install_plist(monkeypatch, tmp_path, home) -> tuple:
 
 def test_a_managed_node_bump_makes_the_installed_plist_stale(monkeypatch, tmp_path):
     """The pm-managed Node dir is part of the generated definition, so a bump must flag the plist."""
-    home = tmp_path / "hermes"
-    home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(home))
+    home = _plist_home(monkeypatch, tmp_path)
     bin_dir = home / "node_modules" / ".bin"  # a service bin dir ahead of Node: the prefix count must decide
     bin_dir.mkdir(parents=True)
     old_dir = _seed_managed_node(home, "26.7.0")
@@ -69,9 +83,7 @@ def test_a_managed_node_bump_makes_the_installed_plist_stale(monkeypatch, tmp_pa
 
 def test_a_changed_shell_path_does_not_flag_the_installed_plist(monkeypatch, tmp_path):
     """The PATH tail is the invoking shell's; a different shell must not report a stale service."""
-    home = tmp_path / "hermes"
-    home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(home))
+    home = _plist_home(monkeypatch, tmp_path)
     _seed_managed_node(home, "26.7.0")
     _install_plist(monkeypatch, tmp_path, home)
     assert gateway_cli.launchd_plist_is_current() is True
@@ -83,9 +95,7 @@ def test_a_changed_shell_path_does_not_flag_the_installed_plist(monkeypatch, tmp
 
 def test_an_installed_plist_without_the_managed_node_dir_is_stale(monkeypatch, tmp_path):
     """A definition written before pm recorded Node pins no store dir; that is drift, not a match."""
-    home = tmp_path / "hermes"
-    home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(home))
+    home = _plist_home(monkeypatch, tmp_path)
     node_dir = _seed_managed_node(home, "26.7.0")
     plist_path, installed = _install_plist(monkeypatch, tmp_path, home)
     assert node_dir in installed
@@ -99,9 +109,7 @@ def test_an_installed_plist_without_the_managed_node_dir_is_stale(monkeypatch, t
 
 def test_removing_managed_node_makes_installed_plist_stale(monkeypatch, tmp_path):
     """Removing the pm Node record must not hide a still-installed old Node in the PATH tail."""
-    home = tmp_path / "hermes"
-    home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(home))
+    home = _plist_home(monkeypatch, tmp_path)
     old_dir = _seed_managed_node(home, "26.7.0")
     _, installed = _install_plist(monkeypatch, tmp_path, home)
     assert old_dir in installed
@@ -118,9 +126,7 @@ def test_removing_managed_node_makes_installed_plist_stale(monkeypatch, tmp_path
 def test_a_refresh_from_the_gateway_env_does_not_keep_the_superseded_node(monkeypatch, tmp_path):
     """A refresh run inside the gateway inherits the installed plist's PATH; after a Node bump the
     rewritten plist must not carry the old store Node, or the user's shell then reports it stale."""
-    home = tmp_path / "hermes"
-    home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(home))
+    home = _plist_home(monkeypatch, tmp_path)
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     old_dir = _seed_managed_node(home, "26.7.0")
     plist_path, installed = _install_plist(monkeypatch, tmp_path, home)
