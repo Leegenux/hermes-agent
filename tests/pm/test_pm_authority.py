@@ -136,7 +136,7 @@ def test_failed_replacement_preserves_entry_and_facts(pm_env, monkeypatch, route
         realize()
     facts_path = paths.facts_path()
     old_facts = facts_path.read_bytes() if facts_path.exists() else None
-    entry = paths.store_root() / FakeTool().store_entry("1.0", target)
+    entry = Store(paths.store_root()).entry(FakeTool().store_entry("1.0", target))
     marker = entry / ".pm-stage-pin.json"
     old_marker = marker.read_bytes() if marker.exists() else None
     files = {"bin/unrelated": "bad layout"} if failure == "invalid" else {"bin/faketool": "#!new"}
@@ -281,7 +281,7 @@ def test_failed_restore_preserves_both_interrupted_versions(pm_env, monkeypatch)
 
     ensure("faketool", base_env={})
     fact = Facts(paths.facts_path()).get("faketool")
-    entry = paths.store_root() / fact["entry"]
+    entry = Store(paths.store_root()).entry(fact["entry"])
     previous = entry.with_name(".previous-" + entry.name)
     previous.mkdir()
     (previous / "saved").write_text("previous")

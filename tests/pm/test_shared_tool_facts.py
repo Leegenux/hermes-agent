@@ -1,10 +1,12 @@
 """Regression for NousResearch/hermes-agent#149497: shared tool-store pins stay usable."""
 
 import shutil
+from pathlib import Path
 
 from pm import cli, environments, install, lock as pm_lock, paths
 from pm._uv import _toolchain
 from pm.build_operations import verified_tools
+from pm.filesystem import native
 from pm.lock import Facts, Lockfile
 from pm.registry import get_package
 from pm.store import Store, current_target, tree_digest
@@ -165,7 +167,8 @@ def test_cache_hit_on_another_checkouts_install_of_the_same_pin_claims_it(tmp_pa
     monkeypatch.setattr(pm_lock, "install_owner", lambda: "A")
     entry, _ = _publish(root, "python", "1.0", "1" * 64, target, digest=True)
     monkeypatch.setattr(pm_lock, "install_owner", lambda: "B")
-    assert install._install(package, lock, Facts(root / "facts.json"), Store(root), target) == entry
+    installed = install._install(package, lock, Facts(root / "facts.json"), Store(root), target)
+    assert Path(native(installed)) == entry
 
     monkeypatch.setattr(pm_lock, "install_owner", lambda: "A")
     _publish(root, "python", "2.0", "2" * 64, target, digest=True)
