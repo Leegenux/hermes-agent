@@ -69,7 +69,7 @@ const RESERVE_BYTES = 1024 ** 3
 export function gatewayUnitDirs(env: NodeJS.ProcessEnv, home: string): string[] {
   const xdg: string | undefined = env.XDG_CONFIG_HOME?.trim()
 
-  return [path.join(xdg || path.join(home, '.config'), 'systemd', 'user'), '/etc/systemd/system']
+  return [path.posix.join(xdg || path.posix.join(home, '.config'), 'systemd', 'user'), '/etc/systemd/system']
 }
 
 export function payloadCopiesRoot(env: NodeJS.ProcessEnv, home: string): string {

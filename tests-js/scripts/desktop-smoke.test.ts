@@ -321,7 +321,8 @@ test('a backend bound to the tree by environment needs no root in argv', (): voi
     // and never the installation root.
     const resolvedPython = fs.realpathSync(process.execPath)
     const interpreter = path.join(home, 'python3.11')
-    fs.symlinkSync(resolvedPython, interpreter)
+    if (process.platform === 'win32') fs.copyFileSync(resolvedPython, interpreter)
+    else fs.symlinkSync(resolvedPython, interpreter)
 
     const base = { pid: process.pid, parentPid: 1, executable: interpreter, cwd: home, ownership: 'child' as const,
       command: `"${resolvedPython}" "-m" "hermes_cli.main" serve --host 127.0.0.1 --port 0` }
