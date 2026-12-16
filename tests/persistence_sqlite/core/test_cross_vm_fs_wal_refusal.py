@@ -7,6 +7,7 @@ while never live-downgrading an on-disk WAL database and never flagging an ordin
 
 import logging
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,6 +30,10 @@ SPACE_VIRTIOFS = "615 25 0:55 / /mnt/my\\040share rw,relatime - virtiofs share r
 
 
 class TestDetectCrossVmFs:
+    @pytest.fixture(autouse=True)
+    def _linux_mountinfo(self, monkeypatch):
+        monkeypatch.setattr(sqlite_support, "sys", SimpleNamespace(platform="linux"))
+
     @pytest.mark.parametrize("path,expected", [
         ("/data/agent", True),          # fuse.virtiofs bind mount
         ("/mnt/host/db", True),         # 9p bind mount
@@ -51,6 +56,12 @@ class TestDetectCrossVmFs:
 
     def test_missing_mountinfo_conservative_false(self, tmp_path):
         assert _detect_cross_vm_fs("/data", mountinfo_path=str(tmp_path / "nope")) is False
+
+
+def test_non_linux_host_ignores_mountinfo(tmp_path, monkeypatch):
+    monkeypatch.setattr(sqlite_support, "sys", SimpleNamespace(platform="win32"))
+    mi = _mountinfo(tmp_path, [ROOT_EXT4, BIND_VIRTIOFS])
+    assert _detect_cross_vm_fs("/data/agent", mountinfo_path=mi) is False
 
 
 class TestWalRefusalOnCrossVmFs:

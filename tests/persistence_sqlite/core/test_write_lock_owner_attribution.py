@@ -18,8 +18,17 @@ import pytest
 from persistence.sqlite._state.lockowners import parse_proc_locks, state_db_write_lock_holders
 
 
-def test_parse_proc_locks_keeps_only_write_locks_on_our_inodes_and_decodes_the_wal_write_byte():
-    inodes = {(os.makedev(0x103, 0x02), 4194737): "-shm", (os.makedev(0x103, 0x02), 4228330): ""}
+def test_parse_proc_locks_keeps_only_write_locks_on_our_inodes_and_decodes_the_wal_write_byte(monkeypatch):
+    if not hasattr(os, "makedev"):
+        from types import SimpleNamespace
+        from persistence.sqlite._state import lockowners
+
+        # Only the parser's Linux device encoding is missing on Windows.
+        monkeypatch.setattr(lockowners, "os", SimpleNamespace(makedev=lambda major, minor: (major, minor)))
+        device = (0x103, 0x02)
+    else:
+        device = os.makedev(0x103, 0x02)
+    inodes = {(device, 4194737): "-shm", (device, 4228330): ""}
     text = textwrap.dedent("""\
         1: POSIX  ADVISORY  WRITE 594094 103:02:4194737 120 120
         2: POSIX  ADVISORY  READ 594094 103:02:4194737 125 125

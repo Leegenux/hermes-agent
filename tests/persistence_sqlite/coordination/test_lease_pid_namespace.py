@@ -72,6 +72,14 @@ def test_flock_holder_record_qualifies_pid_namespaces(monkeypatch, tmp_path) -> 
     assert f":pidns={_OURS}:" in _compression_lock_holder(object())
 
     # Same namespace + provably gone: break the orphaned lock (unchanged).
+    if os.name == "nt":
+        from types import SimpleNamespace
+
+        def posix_probe(pid, sig):
+            assert pid == dead and sig == 0 and not psutil.pid_exists(pid)
+            raise ProcessLookupError(pid)
+
+        monkeypatch.setattr(state_common, "os", SimpleNamespace(kill=posix_probe))
     assert provably_dead({"pid": dead, "pidns": _OURS, "start_ticks": 1, "acquired_at": 0.0}) is True
     # Foreign namespace: a local absence is not proof — defer.
     assert provably_dead({"pid": dead, "pidns": _SIBLING, "start_ticks": 1, "acquired_at": 0.0}) is False
