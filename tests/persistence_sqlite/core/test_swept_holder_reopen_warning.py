@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -35,7 +36,7 @@ def test_a_read_after_the_sweep_logs_the_reopen_once(mode, caplog):
     with caplog.at_level(logging.WARNING, logger="hermes_state"):
         assert store.sessions.get("nope") is None
         assert open_persistence(profile_scope(home=home)).sessions.get("nope") is None
-    assert _reopen_warnings(caplog, home) == [_WARNING.format("<home>/state.db", "read")]
+    assert _reopen_warnings(caplog, home) == [_WARNING.format(Path("<home>") / "state.db", "read")]
 
 
 @pytest.mark.parametrize("mode", ["wal", "delete"])
@@ -48,7 +49,7 @@ def test_a_write_after_the_sweep_logs_the_reopen_as_a_write(mode, caplog):
     with caplog.at_level(logging.WARNING, logger="hermes_state"):
         seed_session(store, "s1", "cli")
         assert store.sessions.get("s1") is not None
-    assert _reopen_warnings(caplog, home) == [_WARNING.format("<home>/state.db", "write")]
+    assert _reopen_warnings(caplog, home) == [_WARNING.format(Path("<home>") / "state.db", "write")]
 
 
 def test_a_first_open_logs_no_reopen(caplog):

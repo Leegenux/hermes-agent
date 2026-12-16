@@ -6,6 +6,7 @@ A reader runs ``read``, ``describe``, ``read_range`` and ``read_viewer`` without
 from __future__ import annotations
 
 import sqlite3
+import os
 import stat
 from pathlib import Path
 
@@ -68,10 +69,22 @@ def _tree(folder: Path) -> dict[str, tuple[int, int, int]]:
 
 
 @pytest.mark.parametrize("placement", PLACEMENTS)
-def test_a_reader_reads_a_committed_attachment_and_writes_nothing(placement):
+def test_a_reader_reads_a_committed_attachment_and_writes_nothing(placement, monkeypatch):
     home, path, meta = _seed(placement, expired_upload=True)
     root = path.parent / ATTACHMENT_DIR
     root.chmod(0o755)
+    original_mode = stat.S_IMODE(root.stat().st_mode)
+    if os.name != "nt":
+        assert original_mode == 0o755
+    # Windows emulates only the read-only bit, so detect redundant chmod calls too.
+    chmod = os.chmod
+
+    def observe_chmod(path, *args, **kwargs):
+        if not isinstance(path, int) and Path(path).resolve() == root.resolve():
+            pytest.fail("reader tried to change the attachment directory mode")
+        return chmod(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", observe_chmod)
     backend_module._STARTED.clear()
     before = (_tree(root), dump(path, ATTACHMENT_TABLES))
     with open_persistence_reader(home) as reader:
@@ -83,7 +96,7 @@ def test_a_reader_reads_a_committed_attachment_and_writes_nothing(placement):
     assert seen["read_viewer"] == ("ok", {"attachment": attachment, "data": DATA})
     # In a process that has not set the file up, the expired upload is still stored, the folder keeps its mode, and the setup is still owed by the first writable verb.
     assert (_tree(root), dump(path, ATTACHMENT_TABLES)) == before
-    assert stat.S_IMODE(root.stat().st_mode) == 0o755 and backend_module._STARTED == set()
+    assert stat.S_IMODE(root.stat().st_mode) == original_mode and backend_module._STARTED == set()
 
 
 def test_a_reader_on_a_file_without_attachment_tables_answers_as_for_a_missing_attachment():

@@ -66,7 +66,8 @@ def test_import_copies_the_rooms_own_rows_except_its_driver_lease(backend, scope
     store.hosted_room_replicas.demote_room(
         placement="shared", room_id="desk", observed_gateway_id=HANDOFF, observed_epoch=2, local_gateway_id=LOCAL,
         now=NOW)
-    assert "hosted_room_driver_tasks" not in tables(profile)
+    # A read through sqlite3.connect would create a zero-byte profile on first use.
+    assert not profile.exists() or "hosted_room_driver_tasks" not in tables(profile)
 
     assert store.hosted_rooms.import_fenced_rooms(
         epoch=None, room_ids=frozenset({"desk"}), owner="alice", local_gateway_id=LOCAL, handoff_gateway_id=HANDOFF,
