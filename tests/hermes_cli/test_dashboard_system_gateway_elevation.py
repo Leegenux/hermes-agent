@@ -18,7 +18,7 @@ from hermes_cli._launchers import runtime_command
 @pytest.fixture
 def unprivileged(monkeypatch):
     """Run the predicate as a non-root user (CI containers can be root)."""
-    monkeypatch.setattr("os.geteuid", lambda: 1000)
+    monkeypatch.setattr("os.geteuid", lambda: 1000, raising=False)
 
 
 @pytest.fixture
