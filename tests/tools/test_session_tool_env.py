@@ -10,12 +10,13 @@ import pytest
 
 from tests.tools._child_env_fixtures import child_env, run_code
 
-CLIENT = {'PATH': '/client/venv/bin:/usr/bin:/bin', 'VIRTUAL_ENV': '/client/venv', 'NVM_DIR': '/client/.nvm'}
+CLIENT = {'PATH': os.pathsep.join(('/client/venv/bin', '/usr/bin', '/bin')),
+          'VIRTUAL_ENV': '/client/venv', 'NVM_DIR': '/client/.nvm'}
 
 
 @pytest.fixture
 def daemon_env(monkeypatch):
-    monkeypatch.setenv('PATH', '/daemon/bin:/usr/bin:/bin')
+    monkeypatch.setenv('PATH', os.pathsep.join(('/daemon/bin', '/usr/bin', '/bin')))
     monkeypatch.delenv('VIRTUAL_ENV', raising=False)
     monkeypatch.delenv('NVM_DIR', raising=False)
 
@@ -169,7 +170,9 @@ async def test_a_sessions_terminal_runs_with_its_clients_path(tmp_path, monkeypa
     bins = {name: tmp_path / name / 'bin' for name in ('alpha', 'beta')}
     for path in bins.values():
         path.mkdir(parents=True)
-    monkeypatch.setenv('PATH', f'/daemon/bin{os.pathsep}{os.environ["PATH"].split(os.pathsep, 1)[-1]}')
+    daemon_bin = tmp_path / 'daemon' / 'bin'
+    daemon_bin.mkdir(parents=True)
+    monkeypatch.setenv('PATH', f'{daemon_bin}{os.pathsep}{os.environ["PATH"].split(os.pathsep, 1)[-1]}')
     owner, connection = await _owner(home, monkeypatch)
     try:
         policies = {}
@@ -183,10 +186,13 @@ async def test_a_sessions_terminal_runs_with_its_clients_path(tmp_path, monkeypa
         # Listed toolchain names travel; a credential-looking name never lands in the stored policy.
         assert set(policies['alpha'].client_env()) == {'PATH', 'NVM_DIR', 'MY_TOOLCHAIN_HOME'}
         outputs = await asyncio.to_thread(_overlapping_terminal_turns, owner, policies)
+        assert outputs.keys() == bins.keys()
         for name, runs in outputs.items():
             for out in runs:  # the first command, then again on the cached environment
                 path, nvm, toolchain = out.strip().splitlines()[-1].split('|')
-                assert str(bins[name]) in path.split(os.pathsep) and '/daemon/bin' not in path.split(os.pathsep)
+                paths = path.split(os.pathsep)
+                assert str(bins[name]) in paths and str(daemon_bin) not in paths
+                assert all(str(other) not in paths for key, other in bins.items() if key != name)
                 assert nvm == str(bins[name].parent) and toolchain == f'/opt/{name}'
     finally:
         from tools.terminal_tool_lifecycle import cleanup_all_environments
@@ -209,7 +215,9 @@ def _overlapping_terminal_turns(owner, policies):
         tokens = set_session_vars(platform='local', session_key=f'agent:main:local:dm:{name}', session_id=name)
         try:
             with policy_scope(policy, authority=owner):
-                command = 'echo "$PATH|$NVM_DIR|$MY_TOOLCHAIN_HOME"'
+                # Git Bash maps the host temp directory to /tmp. Resolve it in the same shell.
+                path_expr = '$(cygpath -wp "$PATH")' if os.name == 'nt' else '$PATH'
+                command = f'printf "%s|%s|%s\\n" "{path_expr}" "$NVM_DIR" "$MY_TOOLCHAIN_HOME"'
                 first = json.loads(terminal_tool(command, task_id='same-task'))['output']
                 barrier.wait(timeout=60)  # both sessions now hold a cached environment for 'same-task'
                 outputs[name] = (first, json.loads(terminal_tool(command, task_id='same-task'))['output'])

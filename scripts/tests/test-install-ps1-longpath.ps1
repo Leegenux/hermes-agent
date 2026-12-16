@@ -135,7 +135,7 @@ function Invoke-Normalization {
         # case sets, and every rewrite assertion came back "not rewritten".
         # `&` inherits the environment on every host.
         #
-        # stderr is merged into the same file rather than redirected separately:
+        # Merge stderr only on Windows PowerShell 5.1.
         # Windows PowerShell 5.1 wraps ANY stderr from a native command in a
         # NativeCommandError record, and a bare `2>$file` still emits that
         # record into this script's error stream, which fails the 5.1 lane even
@@ -147,14 +147,24 @@ function Invoke-Normalization {
         $ErrorActionPreference = 'Continue'
         $global:LASTEXITCODE = 0
         try {
-            & $psExe @callArgs *> $outFile
+            if ($PSVersionTable.PSVersion.Major -ge 7) {
+                # A deliberately missing TEMP emits a drive warning before the installer runs.
+                & $psExe @callArgs 1> $outFile 2> $errFile
+            } else {
+                & $psExe @callArgs *> $outFile
+            }
         } finally {
             $ErrorActionPreference = $prevEAP
         }
         $exitCode = $LASTEXITCODE
         $raw = @(Get-Content -LiteralPath $outFile -ErrorAction SilentlyContinue)
-        $stderr = ($raw | Where-Object { $_ -like '`[hermes`]*' }) -join "`n"
-        $stdout = ($raw | Where-Object { $_ -notlike '`[hermes`]*' }) -join "`n"
+        if ($PSVersionTable.PSVersion.Major -ge 7) {
+            $stderr = (Get-Content -LiteralPath $errFile) -join "`n"
+            $stdout = $raw -join "`n"
+        } else {
+            $stderr = ($raw | Where-Object { $_ -like '`[hermes`]*' }) -join "`n"
+            $stdout = ($raw | Where-Object { $_ -notlike '`[hermes`]*' }) -join "`n"
+        }
     } finally {
         foreach ($key in $saved.Keys) {
             if ($null -eq $saved[$key]) {
@@ -169,11 +179,15 @@ function Invoke-Normalization {
     if ($null -eq $stdout) { $stdout = '' }
     $stdout = $stdout.Trim()
     $script:lastRaw = if ($stdout) { $stdout } else { '(child produced no stdout)' }
+    if ($stderr) { $script:lastRaw += "`nstderr: $stderr" }
     $script:lastEnv = ($env0.Keys | Sort-Object | ForEach-Object { "$_=$($env0[$_])" }) -join '; '
 
     $paths = $null
     if ($stdout) {
         try { $paths = $stdout | ConvertFrom-Json } catch { $paths = $null }
+    }
+    if ($exitCode -ne 0 -or $paths -isnot [PSCustomObject] -or $paths.normalized -isnot [PSCustomObject]) {
+        throw "invalid path report (exit $exitCode): $script:lastRaw"
     }
 
     # normalized is an object keyed by variable name; flatten to a hashtable so

@@ -101,7 +101,8 @@ def test_node_sidecar_retains_output_and_exit_status(
         return context
 
     def run_npm(cmd, **kwargs):
-        assert cmd == [str(npm), install_cmd, "--no-audit", "--no-fund"]
+        assert Path(cmd[0]) == npm  # Windows which() uses the case of PATHEXT.
+        assert cmd[1:] == [install_cmd, "--no-audit", "--no-fund"]
         assert kwargs["env"] == context.env
         assert kwargs["cwd"] == str(tmp_path)
         # Keep the real Runner and decoding path; only replace npm's process
@@ -115,7 +116,7 @@ def test_node_sidecar_retains_output_and_exit_status(
     error = ws.install_node_sidecar(tmp_path)
 
     assert acquisitions == [("npm", {"explicit": False})]
-    assert len(completed) == 1
+    assert len(completed) == 1, error
     assert completed[0].returncode == returncode
     expected = diagnostic + "�"
     if returncode:

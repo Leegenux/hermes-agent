@@ -140,7 +140,7 @@ _TAIL = ["dashboard", "--no-open", "--host", "0.0.0.0", "--port", "9119"]
 
 @pytest.mark.parametrize("argv", [["python3", "hermes_cli/main.py", *_TAIL],   # a relative script after python
                                   ["./venv/bin/hermes", *_TAIL],              # a relative launcher
-                                  ["/venv/bin/python", "-u", "-m", "hermes_cli.main", *_TAIL]])
+                                  [sys.executable, "-u", "-m", "hermes_cli.main", *_TAIL]])
 def test_a_launch_that_needs_its_working_directory_is_refused_when_it_cannot_be_read(home, capsys, argv):
     """Started again without its working directory, a relative launcher or script (or `python -m`) would
     not be found: refused (exit 3) before the hand-started backend is stopped."""
@@ -154,12 +154,14 @@ def test_a_launch_that_needs_its_working_directory_is_refused_when_it_cannot_be_
     assert "old_stop" not in host.calls and host.old["active"] is True
     assert code == engine.EXIT_BLOCKED, out
     assert "working directory could not be read" in out
+    if "-m" in argv:
+        assert "runs `python -m ...`" in out
 
 
 def test_a_hermes_model_flag_is_not_python_module_mode(home):
     """`hermes -m <model> dashboard` from an absolute entry point runs anywhere: not refused."""
     host = FakeHost(home, supervisor="manual")
-    host.argv = ["/opt/hermes/bin/hermes", "-m", "local-model", *_TAIL]
+    host.argv = [str(home / "bin" / "hermes"), "-m", "local-model", *_TAIL]
     host.process_cwd = lambda pid: None
 
     assert engine.cmd_apply(host, _args()) == engine.EXIT_OK
@@ -183,7 +185,8 @@ def test_the_installed_launcher_and_value_options_are_not_a_relative_script(home
     """`python -I -c <bootstrap> dashboard` (the installed launcher, whose bootstrap source holds paths) and
     `python -X dev /abs/script` need no working directory: not refused when it cannot be read."""
     host = FakeHost(home, supervisor="manual")
-    argv = _installed_launcher_argv(tmp_path) if not extra else ["/venv/bin/python", *extra, "/opt/h/hermes_cli/main.py", *_TAIL]
+    argv = _installed_launcher_argv(tmp_path) if not extra else [
+        str(home / "bin" / "python"), *extra, str(home / "hermes_cli" / "main.py"), *_TAIL]
     host.argv = argv
     host.process_cwd = lambda pid: None
 
@@ -192,7 +195,7 @@ def test_the_installed_launcher_and_value_options_are_not_a_relative_script(home
 
 def test_a_relative_script_after_a_value_option_is_still_refused(home, capsys):
     host = FakeHost(home, supervisor="manual")
-    host.argv = ["/venv/bin/python", "-X", "dev", "hermes_cli/main.py", *_TAIL]
+    host.argv = [str(home / "bin" / "python"), "-X", "dev", "hermes_cli/main.py", *_TAIL]
     host.process_cwd = lambda pid: None
 
     assert engine.cmd_apply(host, _args()) == engine.EXIT_BLOCKED

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from pathlib import Path
 import tempfile
 
 import pytest
@@ -12,6 +13,38 @@ import pytest
 from hermes_cli.web_routers import display
 from tools.bot_desktop import lease
 from tests.bot_desktop_lease import reset_lease
+
+
+@pytest.fixture(autouse=True)
+def _windows_rfb_streams(monkeypatch):
+    if os.name != 'nt':
+        return
+    # Windows asyncio has no Unix stream API. Match each socket path to a
+    # private loopback listener so the bridge still drives a real stream.
+    listeners = {}
+
+    async def start(callback, *, path):
+        async def serve(reader, writer):
+            try:
+                result = callback(reader, writer)
+                if result is not None:
+                    await result
+                else:
+                    await reader.read()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(serve, '127.0.0.1', 0)
+        listeners[Path(path).resolve()] = server.sockets[0].getsockname()
+        Path(path).touch()
+        return server
+
+    async def connect(path):
+        return await asyncio.open_connection(*listeners[Path(path).resolve()])
+
+    monkeypatch.setattr(asyncio, 'start_unix_server', start, raising=False)
+    monkeypatch.setattr(asyncio, 'open_unix_connection', connect, raising=False)
 
 
 class _Ws:
@@ -109,7 +142,9 @@ def test_a_takeover_made_by_another_process_stops_input_within_the_refresh_inter
         ws = _OpenWs()
         task = asyncio.create_task(display._bridge(ws, {"hermes_home": home, "viewer_id": "desk-1"}))
         try:
+            deadline = asyncio.get_running_loop().time() + 5
             while "allow" not in captured:
+                assert not task.done() and asyncio.get_running_loop().time() < deadline
                 await asyncio.sleep(0.01)
             assert captured["allow"]() is True
             # Another process takes over: the file changes, no listener in this process is told.

@@ -19,7 +19,13 @@ from tests.pm._fixtures import (
 )
 
 
-def test_stage_tools_copies_verified_closure_without_acquiring_or_live_state(tmp_path, client, monkeypatch, served):
+@pytest.mark.parametrize("external_link", [
+    *(["junction"] if os.name == "nt" else []),
+    pytest.param("symlink", marks=pytest.mark.require_symlinks),
+])
+def test_stage_tools_copies_verified_closure_without_acquiring_or_live_state(
+    tmp_path, client, monkeypatch, served, external_link,
+):
     import importlib.util
     import pm
     from pm.lock import Facts, Lockfile
@@ -105,14 +111,22 @@ def test_stage_tools_copies_verified_closure_without_acquiring_or_live_state(tmp
     # A locally recorded link must not turn an independent copy into a shared
     # mutable file in the cache or another caller's tree.
     external = tmp_path / "external"
-    external.write_text("shared", encoding="utf-8")
     original.unlink()
-    original.symlink_to(external)
+    if external_link == "junction":
+        import _winapi
+
+        external.mkdir()
+        (external / "shared").write_text("shared", encoding="utf-8")
+        _winapi.CreateJunction(str(external), str(original))
+    else:
+        external.write_text("shared", encoding="utf-8")
+        original.symlink_to(external)
+    assert original.samefile(external)
     package = module.CopyTool()
     entry = original.parent
     facts.record(package.name, "1.0", entry.name, package.env(entry, target), source,
                  target=target, artifacts=facts.get("copy-tool")["artifacts"], digest=tree_digest(entry))
-    with pytest.raises(InstallError, match="source.*verification|escapes"):
+    with pytest.raises(InstallError, match="tool copy link escapes entry"):
         pm.stage_tools(["copy-tool"], source_store=source, out=tmp_path / "other-output", target=target)
 
 

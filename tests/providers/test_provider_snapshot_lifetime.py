@@ -7,6 +7,7 @@ import os
 import queue
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 from contextlib import contextmanager
@@ -99,13 +100,23 @@ def _write_release(plugin: Path, version: int) -> None:
 
 
 @pytest.fixture
-def installation(tmp_path):
-    home = tmp_path / "home"
+def snapshot_workspace(tmp_path):
+    if os.name != 'nt':
+        yield tmp_path
+        return
+    # Leave room for the nested provider module and its staging directory.
+    with tempfile.TemporaryDirectory(prefix='snap-') as root:
+        yield Path(root).resolve()
+
+
+@pytest.fixture
+def installation(snapshot_workspace):
+    home = snapshot_workspace / "home"
     home.mkdir()
     (home / "config.yaml").write_text("plugins:\n  isolation: in-process\n", encoding="utf-8")
     plugin = home / "plugins" / "snapshot-demo"
     _write_release(plugin, 1)
-    os_temp = tmp_path / "os-temp"
+    os_temp = snapshot_workspace / "os-temp"
     os_temp.mkdir()
     return home, plugin, os_temp
 
