@@ -19,9 +19,10 @@ afterAll(() => rmSync(scratch, { recursive: true, force: true }))
 // compares engines.pnpm with itself, so the root preinstall refuses any pnpm but the
 // managed one.
 function preinstall(userAgent, cwd = repo) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'npm_config_user_agent'))
   return spawnSync(root.scripts.preinstall, {
-    cwd, shell: true, encoding: 'utf8',
-    env: { ...process.env, npm_config_user_agent: userAgent },
+    cwd, shell: true, encoding: 'utf8', timeout: 10_000,
+    env: { ...env, npm_config_user_agent: userAgent },
   })
 }
 
@@ -56,7 +57,7 @@ test('without a pm/lock.json pnpm pin the root preinstall says so', () => {
   const run = preinstall(`pnpm/${pinned}`, cwd)
   expect(run.stderr).toMatch(/pm\/lock\.json pins no pnpm/)
   expect(run.status).toBe(1)
-})
+}, 25_000)
 
 // The guard is only as good as pnpm running the root preinstall when the root
 // is not the project being installed. pnpm stamps pnpm_config_user_agent into the
@@ -76,7 +77,7 @@ function install(dir, cwd, args, userAgent) {
     pnpm_config_store_dir: join(dir, '.store'), pnpm_config_cache_dir: join(dir, '.cache'), pnpm_config_state_dir: join(dir, '.state') }
   // pnpm also honours an inherited upper-case twin (PNPM_CONFIG_IGNORE_SCRIPTS) beside the name set here.
   const names = new Set(Object.keys(overrides).map(name => name.toUpperCase()))
-  const inherited = Object.entries(process.env).filter(([name]) => !names.has(name.toUpperCase()))
+  const inherited = Object.entries(process.env).filter(([name]) => !names.has(name.toUpperCase()) && !/^npm_config_/i.test(name))
   try {
     execFileSync(pnpmCommand(), ['install', ...args], {
       cwd, encoding: 'utf8', stdio: 'pipe', env: { ...Object.fromEntries(inherited), ...overrides },
