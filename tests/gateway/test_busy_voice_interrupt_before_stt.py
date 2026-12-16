@@ -90,3 +90,42 @@ async def test_busy_voice_note_interrupts_before_its_transcription_finishes(rout
         event, adapter, source, "", log_context="Voice-drain")
     assert transcripts == ["stop that"] and text.startswith('"stop that"')
     assert stt_calls == [str(voice)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('platform', [Platform.SLACK, Platform.TELEGRAM])
+async def test_drained_voice_echo_uses_the_queued_messages_route(platform, tmp_path, monkeypatch):
+    runner = GatewayRunner(config=GatewayConfig())
+    monkeypatch.setattr(runner, '_should_echo_stt_transcripts', lambda: True)
+    chat = 'C1' if platform == Platform.SLACK else '12345'
+    route = dict(platform=platform, chat_id=chat, chat_type='dm', thread_id='77')
+    previous = SessionSource(**route, user_id='U1', scope_id='T1', message_id='101')
+    queued = SessionSource(**route, user_id='U2', scope_id='T2', message_id='102')
+    key = runner._session_key_for_source(queued)
+    voice = tmp_path / 'queued.ogg'
+    voice.write_bytes(b'OggS')
+    event = MessageEvent(text='', message_type=MessageType.VOICE, source=queued, message_id='103',
+                         media_urls=[str(voice)], media_types=['audio/ogg'])
+    adapter = _Adapter()
+    adapter._pending_messages[key] = event
+    adapter.get_pending_message = adapter._pending_messages.pop
+    echoes = []
+
+    async def transcribe(path, *_args):
+        return 'queued speech', f'"queued speech"\n[User sent audio: {path}]'
+
+    async def send(chat_id, content, *, metadata):
+        echoes.append((chat_id, content, metadata))
+        return SimpleNamespace(success=True)
+
+    monkeypatch.setattr(runner, '_transcribe_one_clip', transcribe)
+    adapter.send = send
+    drained, text = await runner._run_agent_drain_pending({'interrupted': True}, adapter, previous, key)
+    assert drained is event and 'queued speech' in text
+    (destination, content, metadata), = echoes
+    assert destination == chat and 'queued speech' in content and metadata['thread_id'] == '77'
+    if platform == Platform.SLACK:
+        assert metadata['slack_team_id'] == metadata['scope_id'] == 'T2'
+        assert metadata['user_id'] == 'U2' and metadata['message_id'] == '103'
+    else:
+        assert metadata['direct_messages_topic_id'] == '77' and metadata['telegram_reply_to_message_id'] == '103'

@@ -1527,9 +1527,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 # Transcribe audio BEFORE it becomes the next user turn (real transcript, not a path).
                 _pending_text = pending_event.text or ""
                 if self._pending_event_audio_paths(pending_event):
+                    queued_source = pending_event.source or source
                     pending, _ = await self._transcribe_and_echo_pending_voice(
-                        pending_event, adapter, source, _pending_text, log_context="Voice-drain",
-                        metadata={"thread_id": source.thread_id} if source.thread_id else None,
+                        pending_event, adapter, queued_source, _pending_text, log_context="Voice-drain",
+                        metadata=self._event_thread_metadata(pending_event, queued_source) or None,
                     )
                     pending = pending or _build_media_placeholder(pending_event)
                 else:
