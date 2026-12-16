@@ -137,7 +137,17 @@ it.skipIf(process.platform === 'win32')('fails a packaged symlink that points so
   expect(failure.message).toContain('tools/pnpm/bin/pnpm-cli: symlink to pnpm became symlink to missing-pnpm')
 })
 
-it('checks the macOS copy before signing repairs a flattened Chromium framework', async () => {
+it('checks the macOS copy before signing repairs a flattened Chromium framework', async ({ skip }) => {
+  if (process.platform === 'win32') {
+    const probe = scratch()
+    try {
+      fs.symlinkSync('binary', path.join(probe, 'F'), 'file')
+      fs.symlinkSync('A', path.join(probe, 'Current'), 'dir')
+    } catch (error) {
+      if (error.syscall !== 'symlink' || error.code !== 'EPERM') throw error
+      return skip('Windows account cannot create the framework symlinks')
+    }
+  }
   const chromium = path.join('tools', 'chromium-1208', 'Chromium.app')
   const framework = path.join(chromium, 'Contents', 'Frameworks', 'F.framework')
   const identity = '0123456789ABCDEF0123456789ABCDEF01234567'
