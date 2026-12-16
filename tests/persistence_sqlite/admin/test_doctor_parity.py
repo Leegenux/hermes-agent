@@ -27,11 +27,11 @@ from tests.persistence_sqlite.admin._main_reference import _session_count, _writ
 from tui_gateway.change_watcher import _newest_mtime_ns
 
 _HOLD = """
-import sqlite3, sys
+import os, sqlite3, sys
 conn = sqlite3.connect(sys.argv[1], isolation_level=None)
 conn.execute("BEGIN")
 conn.execute("SELECT COUNT(*) FROM sessions").fetchone()
-print("ready", flush=True)
+print(os.getpid(), flush=True)
 sys.stdin.read()
 """
 
@@ -91,13 +91,17 @@ def store_pair(tmp_path):
 
 
 def _tear_sessions_btree(path: Path) -> None:
-    """Overwrite the cell pointers of the ``sessions`` root page: canonical-table damage, not FTS."""
+    """Zero the page-type byte of the ``sessions`` root page: canonical-table damage, not FTS.
+
+    Overwriting the page-type byte fails ``btreeInitPage`` deterministically; writing an
+    out-of-page cell pointer (``0xFFFF``) makes SQLite 3.53's ``PRAGMA integrity_check``
+    alternate between raising and returning different row texts on the same file."""
     with closing(sqlite3.connect(path)) as raw:
         page_size = raw.execute("PRAGMA page_size").fetchone()[0]
         root = raw.execute("SELECT rootpage FROM sqlite_master WHERE name='sessions'").fetchone()[0]
     with open(path, "r+b") as f:
-        f.seek((root - 1) * page_size + 8)
-        f.write(b"\xff\xff" * 8)
+        f.seek((root - 1) * page_size)
+        f.write(b"\x00")
 
 
 def _corrupt_fts_index_data(path: Path) -> None:
@@ -119,16 +123,26 @@ def _corrupt_duplicate_fts(path: Path) -> None:
 @contextmanager
 def _held(*paths: Path):
     """One child process per path holding it open inside a read transaction until the block exits."""
-    procs = [subprocess.Popen([sys.executable, "-c", _HOLD, str(path)], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, text=True) for path in paths]
+    # The Windows venv launcher has its own PID. This child needs only the standard library.
+    python = sys._base_executable if sys.platform == "win32" else sys.executable
+    procs = []
     try:
-        for proc in procs:
-            assert proc.stdout.readline().strip() == "ready"
+        for path in paths:
+            proc = subprocess.Popen([python, "-I", "-c", _HOLD, str(path)], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, text=True)
+            procs.append(proc)
+            assert proc.stdout.readline().strip() == str(proc.pid)
         yield procs
     finally:
         for proc in procs:
-            proc.kill()
-            proc.wait(timeout=10)
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+            finally:
+                proc.stdout.close()
 
 
 def _admin(path: Path, *, read_only: bool = True) -> SQLiteStoreAdmin:
@@ -157,7 +171,11 @@ def test_probes_on_a_held_file(store_pair):
         holders = foreign_state_db_holders(path)
         assert holders and {pid for pid, _ in holders} == {proc.pid}
         assert admin.foreign_holders() == holders
-        assert admin.holder_count() == count_db_holders(path) >= 1
+        if sys.platform == "win32":
+            # The optional count uses /proc or libproc. The foreign PID scan above still applies.
+            assert admin.holder_count() is count_db_holders(path) is None
+        else:
+            assert admin.holder_count() == count_db_holders(path) >= 1
         for force_hint in ("--force", None):
             refusal = held_store_refusal(path, command="optimize-storage", force_hint=force_hint)
             assert refusal is not None and str(proc.pid) in refusal

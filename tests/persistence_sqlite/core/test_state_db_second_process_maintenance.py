@@ -60,7 +60,11 @@ def test_repair_refuses_delete_mode_db_held_open_by_another_process(delete_mode_
     assert "stop the gateway" in (report["error"] or "").lower()
 
 
-def test_holder_scan_sees_through_a_symlinked_home(tmp_path):
+@pytest.mark.parametrize("link", [
+    *(["junction"] if sys.platform == "win32" else []),
+    pytest.param("symlink", marks=pytest.mark.require_symlinks),
+])
+def test_holder_scan_sees_through_a_symlinked_home(tmp_path, link):
     """psutil/libproc report the resolved pathname; a holder opened via the real path must be found
     when the scan is asked about the alias, or maintenance proceeds under a live writer. The Linux
     /proc leg already compares inodes; the textual psutil leg (macOS) is the one this pins."""
@@ -71,17 +75,31 @@ def test_holder_scan_sees_through_a_symlinked_home(tmp_path):
     real = tmp_path / "real-home"
     real.mkdir()
     alias = tmp_path / "alias-home"
-    alias.symlink_to(real, target_is_directory=True)
+    if link == "junction":
+        import _winapi
+
+        _winapi.CreateJunction(str(real), str(alias))
+    else:
+        alias.symlink_to(real, target_is_directory=True)
+    assert alias.samefile(real)
     db = real / "state.db"
     sqlite3.connect(db).execute("CREATE TABLE t(x)").connection.close()
     holder = subprocess.Popen(
-        [sys.executable, "-c",
-         f"import sqlite3, sys, time; c = sqlite3.connect({str(db)!r}); c.execute('BEGIN IMMEDIATE'); "
-         "print('held', flush=True); time.sleep(30)"],
-        stdout=subprocess.PIPE, text=True)
+        [sys._base_executable if sys.platform == "win32" else sys.executable, "-I", "-c",
+         f"import os, sqlite3, sys; c = sqlite3.connect({str(db)!r}); c.execute('BEGIN IMMEDIATE'); "
+         "print(os.getpid(), flush=True); sys.stdin.read(); c.close()"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
-        assert holder.stdout.readline().strip() == "held"
-        assert any(pid == holder.pid for pid, _ in foreign_state_db_holders(alias / "state.db"))
+        assert holder.stdout.readline().strip() == str(holder.pid)
+        assert {pid for pid, _ in foreign_state_db_holders(alias / "state.db")} == {holder.pid}
     finally:
-        holder.kill()
-        holder.wait()
+        holder.stdin.close()
+        try:
+            holder.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            holder.kill()
+            holder.wait(timeout=10)
+            raise
+        finally:
+            holder.stdout.close()
+    assert holder.returncode == 0
