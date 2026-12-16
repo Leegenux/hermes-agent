@@ -777,7 +777,19 @@ def test_real_sync_retains_selection_until_commit(locked_project, tmp_path, monk
     assert config.read_bytes() == config_bytes
 
 
-def test_live_apply_keeps_selection_on_failed_union(locked_project, tmp_path, monkeypatch):
+@pytest.fixture
+def generation_home(tmp_path):
+    if os.name != "nt":
+        yield tmp_path / "isolated-home"
+        return
+    import tempfile
+
+    # The generation adds a workspace and plugin digest below the install ID.
+    with tempfile.TemporaryDirectory() as directory:
+        yield Path(directory).resolve()
+
+
+def test_live_apply_keeps_selection_on_failed_union(locked_project, generation_home, monkeypatch):
     from pm.environments import runtime_facts_path, selected_venv
     from pm.lock import Facts
     from pm.packages import Venv
@@ -789,14 +801,14 @@ def test_live_apply_keeps_selection_on_failed_union(locked_project, tmp_path, mo
     metadata.write_text(metadata.read_text(encoding="utf-8-sig").replace('[tool.uv.workspace]\nmembers=["member"]\n', ""), encoding="utf-8")
     _run([str(uv), "lock", "--python", sys.executable], cwd=source, env=env)
     source_lock = (source / "uv.lock").read_bytes()
-    monkeypatch.setattr(Path, "home", lambda: tmp_path / "isolated-home")
-    monkeypatch.setenv("HERMES_HOME", env["HERMES_HOME"])
+    monkeypatch.setattr(Path, "home", lambda: generation_home)
+    monkeypatch.setenv("HERMES_HOME", str(generation_home / ".hermes"))
     monkeypatch.setattr(pm.paths, "repo_root", lambda: source)
     # Tool acquisition is the adapter's job; the same prepared env is not mutated.
     monkeypatch.setattr("pm._uv._toolchain", lambda **kwargs: (uv, Path(sys.executable)))
-    original_env = dict(env)
+    original_env = dict(os.environ)
     prepared = Venv().apply(["chosen"], plugin_dirs=[source / "member"])
-    assert env == original_env
+    assert dict(os.environ) == original_env
     assert selected_venv(source) == source / "venv", "preparation must not select the candidate"
     assert (prepared["environment"].parent / ".lease-managed").is_file()
     facts = Facts(runtime_facts_path(source))
@@ -812,7 +824,7 @@ def test_live_apply_keeps_selection_on_failed_union(locked_project, tmp_path, mo
     assert facts.path.read_bytes() == prior_facts
     assert set(generations.iterdir()) == prior_generations
     assert (source / "uv.lock").read_bytes() == source_lock
-    assert env == original_env
+    assert dict(os.environ) == original_env
 
 
 def test_no_config_drops_bridged_index_settings_from_child_env(tmp_path):

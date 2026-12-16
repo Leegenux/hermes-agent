@@ -116,11 +116,29 @@ def test_project_environment_replaces_generation_when_pinned_python_moves(instal
                  artifacts=[digest], digest=tree_digest(uv.parent))
 
     class FixturePython(Python):
-        binary_rel = {"win32": "Scripts/python.exe", "posix": "bin/python"}
+        binary_rel = {"win32": "python.exe", "posix": "bin/python"}
 
     monkeypatch.setitem(registry._packages, "python", FixturePython())
-    interpreters = [stage_host_python(store / name / "bin" / "python")
-                    for name in ("python-a", "python-b")]
+
+    def stage_python(prefix):
+        if os.name != "nt":
+            return stage_host_python(prefix / "bin" / "python")
+        # A Windows base interpreter loads its DLLs and Lib beside python.exe.
+        host = Path(sys.base_prefix)
+        prefix.mkdir()
+        shutil.copy2(sys._base_executable, prefix / "python.exe")
+        shutil.copy2(prefix / "python.exe", prefix / "python3.exe")
+        for dll in host.glob("*.dll"):
+            shutil.copy2(dll, prefix / dll.name)
+        for name in ("DLLs", "Lib"):
+            shutil.copytree(host / name, prefix / name,
+                            ignore=shutil.ignore_patterns("site-packages", "test", "__pycache__", "idlelib", "tkinter"))
+        return prefix / "python.exe"
+
+    prefixes = [store / name for name in ("python-a", "python-b")]
+    interpreters = [stage_python(prefix) for prefix in prefixes]
+    for prefix in prefixes:
+        assert not FixturePython().verify(prefix, target)
     project = tmp_path / "project"
     project.mkdir()
     wheel = _wheel(tmp_path, "side_dep")
@@ -136,20 +154,20 @@ def test_project_environment_replaces_generation_when_pinned_python_moves(instal
     locked = (project / "uv.lock").read_bytes()
     selection_root = tmp_path / "selection"
     chosen = []
-    for interpreter in (*interpreters, interpreters[0]):
-        facts.record("python", "test", interpreter.parent.parent.name, {}, store,
-                     target=target, artifacts=[digest], digest=tree_digest(interpreter.parent.parent))
+    for prefix in (*prefixes, prefixes[0]):
+        facts.record("python", "test", prefix.name, {}, store,
+                     target=target, artifacts=[digest], digest=tree_digest(prefix))
         selected = operations.ensure_project_environment(
             "test-environment", project, root=selection_root, explicit=True)
         chosen.append(selected)
         assert Path(_run([str(selected), "-I", "-c",
-                          "import sys, side_dep; print(sys.base_prefix)"], cwd=project, env=env)) == interpreter.parent.parent
+                          "import sys, side_dep; print(sys.base_prefix)"], cwd=project, env=env)) == prefix
         assert (project / "uv.lock").read_bytes() == locked
     assert chosen[0] != chosen[1] != chosen[2]
 
     # A failed replacement must leave the previously selected environment intact.
-    facts.record("python", "test", interpreters[1].parent.parent.name, {}, store,
-                 target=target, artifacts=[digest], digest=tree_digest(interpreters[1].parent.parent))
+    facts.record("python", "test", prefixes[1].name, {}, store,
+                 target=target, artifacts=[digest], digest=tree_digest(prefixes[1]))
     active = (selection_root / "active.json").read_bytes()
     monkeypatch.setattr(operations, "build_environment", lambda **kwargs: (_ for _ in ()).throw(RuntimeError("build failed")))
     with pytest.raises(RuntimeError, match="build failed"):
@@ -264,7 +282,7 @@ def test_copy_failure_preserves_previous_python(installed_uv, monkeypatch, damag
     monkeypatch.setattr(python, "verify", lambda *_: "")
     monkeypatch.setitem(registry._packages, "python", python)
     entry_name = python.store_entry("test", target)
-    source = shipped / entry_name
+    source = Store(shipped).entry(entry_name)
     source.mkdir()
     binary_rel = python.binary(source, target).relative_to(source)
     (source / binary_rel).parent.mkdir(parents=True, exist_ok=True)
@@ -302,7 +320,12 @@ def test_copy_failure_preserves_previous_python(installed_uv, monkeypatch, damag
         assert tree_digest(previous) == tree_digest(source)
         assert previous_facts.get("python")["digest"] == facts.get("python")["digest"]
     else:
-        with pytest.raises(InstallError, match="verification|copied bytes|publication refused"):
+        expected = {
+            "source": "bundled copy source failed verification",
+            "copy": "copied bytes do not match the bundled source",
+            "publication": "publication refused",
+        }[damage]
+        with pytest.raises(InstallError, match=expected):
             ensure._install(python, ensure._lockfile(), previous_facts, Store(writable), target,
                             copy_from=(facts, Store(shipped)))
         assert (previous / binary_rel).read_bytes() == b"previous interpreter"
