@@ -8,7 +8,7 @@ from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 
 
-def _replace_state_db(home, owner):
+def _replace_state_db(home, owner, switch):
     donor = StoreHolder(home / "donor" / "state.db")
     donor.set_meta("who", "replacement")
     donor.close()
@@ -17,12 +17,16 @@ def _replace_state_db(home, owner):
     # Quiesce the WAL so a new connection reads the replacement's pages, not the old generation's frames.
     with held._lock:
         held._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    os.replace(home / "donor" / "state.db", home / "state.db")
+    if switch:
+        switch(home / "donor" / "state.db")
+    else:
+        os.replace(home / "donor" / "state.db", home / "state.db")
 
 
-def test_a_handle_opened_after_the_file_was_replaced_serves_another_generation(tmp_path):
+def test_a_handle_opened_after_the_file_was_replaced_serves_another_generation(tmp_path, generation_swap):
+    switch = generation_swap(tmp_path / "state.db")
     with open_persistence(profile_scope(home=tmp_path), eager=True) as owner:
-        _replace_state_db(tmp_path, owner)
+        _replace_state_db(tmp_path, owner, switch)
         with open_persistence(profile_scope(home=tmp_path), eager=True) as late:
             assert late.state_meta.get("who") == "replacement"
             assert not owner.serves_same_store(late) and not late.serves_same_store(owner)

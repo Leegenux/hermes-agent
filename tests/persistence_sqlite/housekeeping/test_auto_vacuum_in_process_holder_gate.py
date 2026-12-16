@@ -45,7 +45,7 @@ def _make_prunable(db, session_id):
     end_session(db, session_id, "done")
 
 
-def test_auto_vacuum_is_not_starved_by_a_retired_write_fenced_generation(tmp_path, scope_a):
+def test_auto_vacuum_is_not_starved_by_a_retired_write_fenced_generation(tmp_path, scope_a, generation_swap):
     """One inode replacement must not stop auto-VACUUM for the process lifetime.
 
     The retired generation is never released (a gateway holds its store until shutdown), so a gate that
@@ -55,13 +55,18 @@ def test_auto_vacuum_is_not_starved_by_a_retired_write_fenced_generation(tmp_pat
     db_path = tmp_path / "state.db"
     _seed(db_path)
 
+    switch = generation_swap(db_path)
     parked = registry.acquire(db_path)
     try:
         # Recovery swap / backup restore shape: the file is replaced, so the next acquire RETIRES
         # ``parked`` (still open, still held, already write-fenced) and opens a fresh generation.
-        replacement = tmp_path / "replacement.db"
-        shutil.copy2(db_path, replacement)
-        replacement.replace(db_path)
+        if switch:
+            parked._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            switch()
+        else:
+            replacement = tmp_path / "replacement.db"
+            shutil.copy2(db_path, replacement)
+            replacement.replace(db_path)
         current = registry.acquire(db_path)
         try:
             assert current is not parked, "inode replacement did not mint a new generation"

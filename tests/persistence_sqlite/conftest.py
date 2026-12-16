@@ -51,3 +51,46 @@ def backend(scope_a, scope_b):
 def _empty_registry():
     yield
     _registry.close_all()
+
+
+@pytest.fixture
+def generation_swap(monkeypatch):
+    """Expose two real SQLite files under one registry key on Windows.
+
+    Windows denies replacement of an open database. Open the first file in a
+    separate directory so its writer and sidecars stay alive until release.
+    Switch only the path lookups, leaving retirement and write fencing to SQLiteBackend.
+    POSIX tests continue to replace the open file directly.
+    """
+    import os
+    import shutil
+    from persistence.sqlite import _holder
+
+    def prepare(path):
+        path = path.resolve()
+        if os.name != "nt":
+            return None
+        first = path.parent / "first-generation" / path.name
+        first.parent.mkdir()
+        if path.exists():
+            shutil.copy2(path, first)
+        original_open = _registry._open_holder
+        identity = _registry._stat_db_file_identity
+        monkeypatch.setattr(_registry, "_open_holder", lambda p: original_open(first if p == path else p))
+        monkeypatch.setattr(_registry, "_stat_db_file_identity", lambda p: identity(first if p == path else p))
+
+        def switch(donor=None):
+            if donor is None:
+                shutil.copy2(first, path)
+            else:
+                donor.replace(path)
+            assert identity(first) and identity(path) and identity(first) != identity(path)
+            monkeypatch.setattr(_registry, "_open_holder", original_open)
+            monkeypatch.setattr(_registry, "_stat_db_file_identity", identity)
+            # A stat of the original name now sees the new inode. The old
+            # connection still owns its original WAL and SHM handles.
+            monkeypatch.setattr(_holder, "_stat_db_file_identity", lambda p: identity(path if p == first else p))
+
+        return switch
+
+    return prepare

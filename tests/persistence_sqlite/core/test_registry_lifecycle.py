@@ -156,12 +156,13 @@ def test_profile_delete_and_recreate_gets_a_fresh_holder(home):
     assert registry.stats() == _census(0, 0, 0)
 
 
-def test_inode_replacement_retires_the_old_generation(home):
+def test_inode_replacement_retires_the_old_generation(home, generation_swap):
     path = home / "state.db"
     donor = StoreHolder(home / "donor" / "state.db")
     donor.set_meta("who", "replacement")
     donor.close()
 
+    switch = generation_swap(path)
     old = registry.acquire(path)
     peer = registry.acquire(path)
     assert peer is old
@@ -169,7 +170,10 @@ def test_inode_replacement_retires_the_old_generation(home):
     # Quiesce the WAL so a new connection reads the replacement's pages, not the old generation's frames.
     with old._lock:
         old._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    os.replace(home / "donor" / "state.db", path)
+    if switch:
+        switch(home / "donor" / "state.db")
+    else:
+        os.replace(home / "donor" / "state.db", path)
 
     current = registry.acquire(path)
     assert current is not old

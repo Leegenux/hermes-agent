@@ -530,18 +530,23 @@ class TestMultiGenerationTeardownBarrier:
         thread.start()
         return thread
 
-    def _two_generations(self, tmp_path, monkeypatch):
+    def _two_generations(self, tmp_path, generation_swap):
         """Acquire a generation, replace the file identity, acquire its successor."""
         db_path = tmp_path / "state.db"
+        switch = generation_swap(db_path)
         old = registry.acquire(db_path)
-        _replace_file_preserving_schema(db_path, db_path)
+        if switch:
+            old._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            switch()
+        else:
+            _replace_file_preserving_schema(db_path, db_path)
         current = registry.acquire(db_path)
         assert current is not old
         return db_path, old, current
 
-    def test_retired_drain_does_not_lift_a_pending_current_teardown(self, tmp_path, monkeypatch):
+    def test_retired_drain_does_not_lift_a_pending_current_teardown(self, tmp_path, monkeypatch, generation_swap):
         """close_all() must not report a finished sweep over a pending close."""
-        db_path, old, current = self._two_generations(tmp_path, monkeypatch)
+        db_path, old, current = self._two_generations(tmp_path, generation_swap)
         resolved = Path(db_path).resolve()
         entered, resume = self._pause_teardown_of(monkeypatch, current)
         errors = []
@@ -581,9 +586,9 @@ class TestMultiGenerationTeardownBarrier:
         assert current._conn is None
         assert registry._tearing_down.get(resolved) is None
 
-    def test_replacement_is_not_published_before_the_last_close_settles(self, tmp_path, monkeypatch):
+    def test_replacement_is_not_published_before_the_last_close_settles(self, tmp_path, monkeypatch, generation_swap):
         """acquire() must not open a writer on top of an unfinished close."""
-        db_path, old, current = self._two_generations(tmp_path, monkeypatch)
+        db_path, old, current = self._two_generations(tmp_path, generation_swap)
         entered, resume = self._pause_teardown_of(monkeypatch, current)
         errors = []
         releaser = self._release_async(current, errors)
