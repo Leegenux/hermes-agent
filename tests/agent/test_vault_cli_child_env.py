@@ -116,7 +116,8 @@ def test_op_whoami_probe_gets_only_allowlisted_env(monkeypatch):
     ambient, candidate = seen
     for env in seen:
         _assert_no_provider_keys(env)
-        assert env["OP_SESSION_demo"] == "session"
+        sessions = {key.upper(): value for key, value in env.items() if key.upper().startswith("OP_SESSION_")}
+        assert sessions == {"OP_SESSION_DEMO": "session"}
         # Proxy / CA-bundle settings reach op, as they did before the allowlist.
         assert env["HTTPS_PROXY"] == "http://proxy.example:3128"
         assert env["SSL_CERT_FILE"] == "/etc/corp-ca.pem"

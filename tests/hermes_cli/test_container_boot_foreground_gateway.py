@@ -8,6 +8,8 @@ import pytest
 
 from hermes_cli.container_boot import reconcile_profile_gateways
 
+pytestmark = pytest.mark.platforms("linux")
+
 _WRAPPER = ["/init", "/opt/hermes/docker/main-wrapper.sh"]
 
 
