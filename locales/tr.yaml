@@ -339,6 +339,7 @@ gateway:
   restart:
     in_progress: "⏳ Gateway yeniden başlatma zaten sürüyor..."
     restarting: "♻ Gateway yeniden başlatılıyor. 60 saniye içinde bildirim almazsanız konsoldan `hermes gateway restart` ile yeniden başlatın."
+    blocked: "⚠️ Not restarting: work is still running. Send `/restart force` to restart anyway — in-flight work is interrupted."
   resume:
     db_unavailable: "Oturum veritabanı kullanılamıyor."
     parse_error: "⚠️ Could not parse `/resume` arguments: {error}. Use quotes around titles with spaces, for example: `/resume \"Project A Plan\"`."
@@ -3561,6 +3562,7 @@ display:
     skill_action: "Skill {action}"
     label_updated: "{label} güncellendi"
     skill_result: "'{name}' skill'i {verb}{path}"
+    skill_size: "'{name}' skill'i {chars} karakter; ayrıntıları references/ klasörüne taşıyın"
     skill_verb:
       created: "oluşturuldu"
       rewritten: "yeniden yazıldı"
