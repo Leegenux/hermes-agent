@@ -1,5 +1,6 @@
 """Literal tag boundaries and real Debian ordering (not a second parser)."""
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -104,9 +105,18 @@ def _build_deb(tmp_path, tag, *, release_commit):
     bin_dir.mkdir()
     payload.mkdir()
     for tool in ("docker", "dpkg-deb", "jq"):
-        (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (bin_dir / tool).write_bytes(b"#!/bin/sh\nexit 0\n")
         (bin_dir / tool).chmod(0o755)
-    (bin_dir / "python3").symlink_to(sys.executable)
+    if os.name == 'nt':
+        # Git Bash can invoke the real interpreter without requiring symlink privileges.
+        from pm.shell import bash
+        shell = bash()
+        assert shell and Path(shell).is_absolute(), 'Git Bash is required on Windows'
+        python = shlex.quote(Path(sys.executable).as_posix())
+        (bin_dir / 'python3').write_text(f'#!/bin/sh\nexec {python} "$@"\n', encoding='utf-8', newline='\n')
+    else:
+        shell = 'bash'
+        (bin_dir / "python3").symlink_to(sys.executable)
     git = ["git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test"]
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "release"], check=True)
@@ -114,8 +124,8 @@ def _build_deb(tmp_path, tag, *, release_commit):
     commit = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
     pinned = ["--release-commit", commit] if release_commit else []
     return subprocess.run(
-        ["bash", str(SCRIPT.parent / "build_deb.sh"), "--repo", str(repo), "--tag", tag, *pinned,
-         "--payload", str(payload), "--out", str(tmp_path / "out")],
+        [shell, (SCRIPT.parent / "build_deb.sh").as_posix(), "--repo", repo.as_posix(), "--tag", tag, *pinned,
+         "--payload", payload.as_posix(), "--out", (tmp_path / "out").as_posix()],
         capture_output=True, text=True, check=False,
         env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"})
 
