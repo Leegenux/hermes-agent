@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import pytest
 import shlex
-from pathlib import Path
 
 from cron import lifecycle_guard
 
@@ -107,7 +106,7 @@ def test_remote_read_budget_charged_before_remote_read(monkeypatch):
         )
         is True
     )
-    assert [Path(p) for p in reads] == [Path("/remote/a.sh").resolve()]
+    assert reads == ["/remote/a.sh"]
 
 
 def test_cumulative_text_budget_bounds_recursive_scan(monkeypatch, tmp_path):
