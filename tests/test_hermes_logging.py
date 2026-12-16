@@ -219,8 +219,6 @@ class TestSetupLogging:
         """A dashboard or serve backend builds agents for several profiles in ONE process, and each
         one calls setup_logging for its own home. The second home must get a router — a bare file
         handler beside the first home's would receive every profile's records."""
-        from logging.handlers import RotatingFileHandler
-
         from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
         profile_home = tmp_path / "profile-b"
@@ -248,8 +246,6 @@ class TestSetupLogging:
     def test_setup_for_an_already_routed_home_adds_no_duplicate_writer(self, hermes_home, tmp_path):
         """Routing already on (multiplexed gateway, Desktop cron ticker): a profile's agent starting
         up must not add a second writer for its home on top of the router."""
-        from logging.handlers import RotatingFileHandler
-
         from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
         profile_home = tmp_path / "profile-b"
@@ -267,7 +263,11 @@ class TestSetupLogging:
         hermes_logging.flush_log_queue()
 
         assert (profile_home / "logs" / "agent.log").read_text().count("once please") == 1
-        assert "once please" not in (hermes_home / "logs" / "agent.log").read_text()
+        # Windows opens files lazily. Send a default record to verify both routes.
+        logging.getLogger("agent.conversation_loop.routed-home-test").info("default route")
+        hermes_logging.flush_log_queue()
+        default = (hermes_home / "logs" / "agent.log").read_text(encoding="utf-8-sig")
+        assert "default route" in default and "once please" not in default
 
     def test_a_component_log_added_after_routing_is_routed_too(self, hermes_home, tmp_path):
         """setup_logging(mode="gateway") for an already-known home AFTER a second home turned
@@ -862,6 +862,24 @@ class TestExternalRotationRecovery:
         assert "AFTER rotation" not in rotated.read_text(encoding="utf-8-sig")
 
 
+def _inject_stream_failure(handler, sick, *, persistent):
+    if hasattr(handler, 'do_write'):
+        # ConcurrentRotatingFileHandler opens and closes its stream for each write.
+        write = handler.do_write
+
+        def fail(msg):
+            if not persistent:
+                handler.do_write = write
+            sick().write(msg)
+
+        handler.do_write = fail
+    else:
+        if persistent:
+            handler._builtin_open = lambda *_a, **_kw: sick()
+        handler.stream.close()
+        handler.stream = sick()
+
+
 def test_eio_from_file_handler_names_the_path_once_then_recovers(tmp_path, capsys):
     """A failing log destination is named once (no per-record traceback) and writes resume
     once the file is reachable again."""
@@ -881,8 +899,7 @@ def test_eio_from_file_handler_names_the_path_once_then_recovers(tmp_path, capsy
     )
     handler.setFormatter(logging.Formatter("%(message)s"))
     try:
-        handler.stream.close()
-        handler.stream = _SickStream()
+        _inject_stream_failure(handler, _SickStream, persistent=False)
         for i in range(5):
             handler.handle(logging.LogRecord("t", logging.INFO, __file__, 0, f"sick {i}", (), None))
         err = capsys.readouterr().err
@@ -892,6 +909,9 @@ def test_eio_from_file_handler_names_the_path_once_then_recovers(tmp_path, capsy
         # Stream dropped, so the next emit reopens the real file and logging resumes.
         handler.handle(logging.LogRecord("t", logging.INFO, __file__, 0, "recovered", (), None))
         assert "recovered" in path.read_text(encoding="utf-8")
+        _inject_stream_failure(handler, _SickStream, persistent=False)
+        handler.handle(logging.LogRecord("t", logging.INFO, __file__, 0, "new outage", (), None))
+        assert capsys.readouterr().err.count(str(path)) == 1
     finally:
         handler.close()
 
@@ -915,9 +935,7 @@ def test_eio_after_successful_reopen_still_names_the_path_once(tmp_path, capsys)
     )
     handler.setFormatter(logging.Formatter("%(message)s"))
     try:
-        handler._builtin_open = lambda *_a, **_kw: _SickStream()
-        handler.stream.close()
-        handler.stream = _SickStream()
+        _inject_stream_failure(handler, _SickStream, persistent=True)
         for i in range(25):
             handler.handle(logging.LogRecord("t", logging.INFO, __file__, 0, f"sick {i}", (), None))
         err = capsys.readouterr().err
@@ -956,7 +974,7 @@ class TestSafeStderr:
         handler = logging.StreamHandler(result)
         handler.handle(logging.LogRecord("unicode", logging.INFO, "", 0, "Session — 日本", (), None))
         handler.flush()
-        assert fake.buffer.getvalue() == "Session — 日本\n".encode()
+        assert fake.buffer.getvalue() == ("Session — 日本" + os.linesep).encode()
 
 
 
