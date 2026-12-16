@@ -8,12 +8,18 @@ Covers:
 
 import json
 import os
+import shlex
 from argparse import Namespace
 
 import pytest
 
 from cron.lifecycle_guard import contains_gateway_lifecycle_command as _contains_gateway_lifecycle_command
 from hermes_cli.cron import cron_command
+
+
+def _shell_path(path):
+    """Quote a fixture path for the POSIX command the test constructs, including on Windows."""
+    return shlex.quote(path.as_posix())
 
 
 # ---------------------------------------------------------------------------
@@ -571,7 +577,7 @@ class TestTerminalToolGatewayLifecycleGuard:
         script.write_text("#!/usr/bin/env bash\nsleep 45\nhermes gateway restart\n", encoding="utf-8")
         self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
 
-        result = json.loads(tt.terminal_tool(command=f"/bin/bash {script}"))
+        result = json.loads(tt.terminal_tool(command=f"/bin/bash {_shell_path(script)}"))
 
         assert result["exit_code"] == 1
         assert "referenced script" in result["error"]
@@ -693,7 +699,7 @@ class TestTerminalToolGatewayLifecycleGuard:
         )
         self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
 
-        result = json.loads(tt.terminal_tool(command=f"/bin/bash {script}"))
+        result = json.loads(tt.terminal_tool(command=f"/bin/bash {_shell_path(script)}"))
 
         assert result["exit_code"] == 1
         assert "referenced script" in result["error"]
@@ -725,7 +731,7 @@ class TestTerminalToolGatewayLifecycleGuard:
         script.chmod(0o700)
         self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
 
-        result = json.loads(tt.terminal_tool(command=str(script)))
+        result = json.loads(tt.terminal_tool(command=_shell_path(script)))
 
         assert result["exit_code"] == 1
 
@@ -748,7 +754,7 @@ class TestTerminalToolGatewayLifecycleGuard:
         self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
 
         result = json.loads(tt.terminal_tool(
-            command=f"/bin/bash -O extglob {script}"
+            command=f"/bin/bash -O extglob {_shell_path(script)}"
         ))
 
         assert result["exit_code"] == 1
@@ -789,18 +795,23 @@ class TestTerminalToolGatewayLifecycleGuard:
 
         self._patch_env(monkeypatch, _FakeEnv(), inside_gateway=True)
 
-        result = json.loads(tt.terminal_tool(command=f"/bin/bash {outer}"))
+        result = json.loads(tt.terminal_tool(command=f"/bin/bash {_shell_path(outer)}"))
 
         assert result["exit_code"] == 1
 
     def test_non_regular_referenced_script_fails_closed(self, monkeypatch, tmp_path):
         import tools.terminal_tool as tt
 
-        fifo = tmp_path / "script.fifo"
-        os.mkfifo(fifo)
+        if os.name == "nt":
+            # NUL is a real character device. Windows has no filesystem FIFO.
+            special = os.devnull
+        else:
+            fifo = tmp_path / "script.fifo"
+            os.mkfifo(fifo)
+            special = _shell_path(fifo)
         self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
 
-        result = json.loads(tt.terminal_tool(command=f"/bin/bash {fifo}"))
+        result = json.loads(tt.terminal_tool(command=f"/bin/bash {special}"))
 
         assert result["exit_code"] == 1
 
@@ -843,7 +854,7 @@ class TestTerminalToolGatewayLifecycleGuard:
         monkeypatch.setattr(
             tt, "_check_all_guards", lambda cmd, env, **kwargs: {"approved": True}
         )
-        command = f"/bin/bash {script}"
+        command = f"/bin/bash {_shell_path(script)}"
 
         result = json.loads(tt.terminal_tool(command=command))
 
@@ -893,7 +904,7 @@ class TestLifecycleGuardModule:
         script = tmp_path / "padded.sh"
         script.write_bytes(b"#!/usr/bin/env bash\n# pad\x00\nhermes gateway restart\n")
         assert (
-            contains_gateway_lifecycle_command_or_referenced_script(f"bash {script}")
+            contains_gateway_lifecycle_command_or_referenced_script(f"bash {_shell_path(script)}")
             is True
         )
 
@@ -911,7 +922,7 @@ class TestLifecycleGuardModule:
         script = tmp_path / "padded_noshebang.sh"
         script.write_bytes(b"# ok\n# pad\x00\nhermes gateway restart\n")
         assert (
-            contains_gateway_lifecycle_command_or_referenced_script(f"bash {script}")
+            contains_gateway_lifecycle_command_or_referenced_script(f"bash {_shell_path(script)}")
             is True
         )
 
@@ -929,7 +940,7 @@ class TestLifecycleGuardModule:
             binary.write_bytes(magic + b"\x00" * 64)
             assert (
                 contains_gateway_lifecycle_command_or_referenced_script(
-                    f"{binary} --version"
+                    f"{_shell_path(binary)} --version"
                 )
                 is False
             )
@@ -946,7 +957,7 @@ class TestLifecycleGuardModule:
         script = tmp_path / "huge.sh"
         script.write_bytes(b"#!/usr/bin/env bash\n# \x00" + b"x" * (1024 * 1024 + 64) + b"\n")
         assert (
-            contains_gateway_lifecycle_command_or_referenced_script(f"bash {script}")
+            contains_gateway_lifecycle_command_or_referenced_script(f"bash {_shell_path(script)}")
             is True
         )
 
@@ -1103,9 +1114,15 @@ class TestLifecycleGuardModule:
         target.write_text("#!/bin/sh\necho safe\n", encoding="utf-8")
 
         bin_dir = tmp_path / "bin"
-        bin_dir.mkdir()
         launcher = bin_dir / "helper"
-        launcher.symlink_to(target)
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(cloud_dir), str(bin_dir))
+        else:
+            bin_dir.mkdir()
+            launcher.symlink_to(target)
+        assert launcher.resolve() == target.resolve()
 
         real_open = lifecycle_guard.os.open
 
@@ -1117,7 +1134,7 @@ class TestLifecycleGuardModule:
         monkeypatch.setattr(lifecycle_guard.os, "open", reject_cloud_open)
 
         assert lifecycle_guard.contains_gateway_lifecycle_command_or_referenced_script(
-            str(launcher)
+            _shell_path(launcher)
         ) is True
 
     def test_third_party_cloudstorage_path_fails_closed_without_opening(
@@ -1150,7 +1167,7 @@ class TestLifecycleGuardModule:
         monkeypatch.setattr(lifecycle_guard.os, "open", reject_cloud_open)
 
         assert lifecycle_guard.contains_gateway_lifecycle_command_or_referenced_script(
-            str(script)
+            _shell_path(script)
         ) is True
 
 
@@ -1340,7 +1357,7 @@ class TestDotSourceIsScannedLikeSource:
     def helper(self, tmp_path):
         script = tmp_path / "helper.sh"
         script.write_text("#!/bin/sh\nhermes gateway restart\n", encoding="utf-8")
-        return script
+        return _shell_path(script)
 
     @pytest.mark.parametrize("form", [". {path}", "source {path}"])
     def test_both_spellings_block_a_referenced_script(self, tmp_path, helper, form):
@@ -1354,7 +1371,7 @@ class TestDotSourceIsScannedLikeSource:
         assert self._scan(f"FOO=1 . {helper}", cwd=str(tmp_path)) is True
 
     def test_dot_source_nested_in_shell_c_is_blocked(self, tmp_path, helper):
-        assert self._scan(f"sh -c '. {helper}'", cwd=str(tmp_path)) is True
+        assert self._scan(f"sh -c {shlex.quote('. ' + helper)}", cwd=str(tmp_path)) is True
 
     @pytest.mark.parametrize("command", [
         # `.` as a plain path argument is not a source and must stay allowed —
@@ -1372,7 +1389,7 @@ class TestDotSourceIsScannedLikeSource:
     def test_sourcing_a_clean_script_is_allowed(self, tmp_path):
         clean = tmp_path / "ok.sh"
         clean.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
-        assert self._scan(f". {clean}", cwd=str(tmp_path)) is False
+        assert self._scan(f". {_shell_path(clean)}", cwd=str(tmp_path)) is False
 
 
 class TestTransparentWrapperPrefixes:
@@ -1396,7 +1413,7 @@ class TestTransparentWrapperPrefixes:
     def helper(self, tmp_path):
         script = tmp_path / "helper.sh"
         script.write_text("#!/bin/sh\nhermes gateway restart\n", encoding="utf-8")
-        return script
+        return _shell_path(script)
 
     @pytest.mark.parametrize("prefix", [
         "sudo", "doas", "env", "nohup", "setsid", "nice", "eatmydata",
@@ -1413,7 +1430,7 @@ class TestTransparentWrapperPrefixes:
     @pytest.mark.parametrize("prefix", ["sudo", "env", "nohup"])
     def test_wrapped_shell_c_payload_is_scanned(self, tmp_path, helper, prefix):
         assert self._scan(
-            f"{prefix} sh -c 'bash {helper}'", cwd=str(tmp_path)
+            f"{prefix} sh -c {shlex.quote('bash ' + helper)}", cwd=str(tmp_path)
         ) is True
 
     @pytest.mark.parametrize("prefix", ["sudo", "env", "nohup", "setsid"])
@@ -1441,14 +1458,15 @@ class TestTransparentWrapperPrefixes:
     @pytest.mark.parametrize("command", [
         # An option carrying a COMMAND STRING is shell source, not an opaque
         # value: skipping it would hide whatever it runs.
-        "env -S 'bash {path}'",
-        "env --split-string='bash {path}'",
-        "su -c 'bash {path}'",
-        "su root -c 'bash {path}'",
-        "runuser -u root -c 'bash {path}'",
+        "env -S {payload}",
+        "env --split-string={payload}",
+        "su -c {payload}",
+        "su root -c {payload}",
+        "runuser -u root -c {payload}",
     ])
     def test_command_string_options_are_rescanned(self, tmp_path, helper, command):
-        assert self._scan(command.format(path=helper), cwd=str(tmp_path)) is True
+        payload = shlex.quote("bash " + helper)
+        assert self._scan(command.format(payload=payload), cwd=str(tmp_path)) is True
 
     @pytest.mark.parametrize("command", [
         # The same wrappers around ordinary work must not start blocking.
@@ -1491,12 +1509,12 @@ class TestTransparentWrapperPrefixes:
         script = tmp_path / name
         script.write_text("#!/bin/sh\nhermes gateway restart\n", encoding="utf-8")
         assert self._scan(f"./{name}", cwd=str(tmp_path)) is True
-        assert self._scan(str(script), cwd=str(tmp_path)) is True
+        assert self._scan(_shell_path(script), cwd=str(tmp_path)) is True
 
     def test_wrapped_clean_script_is_allowed(self, tmp_path):
         clean = tmp_path / "ok.sh"
         clean.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
-        assert self._scan(f"sudo bash {clean}", cwd=str(tmp_path)) is False
+        assert self._scan(f"sudo bash {_shell_path(clean)}", cwd=str(tmp_path)) is False
 
 
 class TestRelativePathDoesNotDisableDataExemption:
@@ -1673,6 +1691,22 @@ class TestTerminalToolGatewayLifecycleGuardRemote:
             lambda: inside_gateway,
         )
 
+    @pytest.mark.parametrize("cwd, script", [
+        ("/remote", "sub/outer.sh"),
+        (None, "/remote/sub/outer.sh"),
+        ("C:/local", "/remote/sub/outer.sh"),
+    ])
+    def test_nested_remote_script_uses_posix_parent(self, cwd, script):
+        from cron.lifecycle_guard import contains_gateway_lifecycle_command_or_referenced_script
+
+        scripts = {
+            "/remote/sub/outer.sh": "bash inner.sh",
+            "/remote/sub/inner.sh": "hermes gateway restart",
+        }
+        assert contains_gateway_lifecycle_command_or_referenced_script(
+            f"bash {script}", cwd=cwd, read_remote_script=scripts.get
+        ) is True
+
     def test_remote_backend_script_read_uses_env_execute(self, monkeypatch, tmp_path):
         import tools.terminal_tool as tt
 
@@ -1719,7 +1753,7 @@ class TestTerminalToolGatewayLifecycleGuardRemote:
 
         self._patch_env(monkeypatch, _LocalEnv(), inside_gateway=True)
         try:
-            result = json.loads(tt.terminal_tool(command=f"bash {db}"))
+            result = json.loads(tt.terminal_tool(command=f"bash {_shell_path(db)}"))
         finally:
             conn.close()
 
@@ -1815,7 +1849,7 @@ class TestLifecycleGuardNeverRaises:
         crash on the binary's decoded bytes."""
         binary = tmp_path / "python3.11"
         binary.write_bytes(b"\x7fELF\x02\x01\x01" + bytes(64) + b"\x90" * 256)
-        assert self._scan(f"{binary} -m json.tool /tmp/x.json") is False
+        assert self._scan(f"{_shell_path(binary)} -m json.tool /tmp/x.json") is False
 
     @pytest.mark.parametrize("command", [
         "run /tmp/foo\x00bar/baz.sh",
@@ -1829,7 +1863,7 @@ class TestLifecycleGuardNeverRaises:
     def test_non_utf8_referenced_file_never_raises(self, tmp_path):
         weird = tmp_path / "weird.sh"
         weird.write_bytes(b"\xff\xfe\x00\x01 not really a script")
-        assert self._scan(f"bash {weird}") is False
+        assert self._scan(f"bash {_shell_path(weird)}") is False
 
     def test_sourced_zshrc_docker_completions_dir_is_not_blocked(self, tmp_path):
         """#86753: Docker Desktop writes ``fpath=(~/.docker/completions …)``
@@ -1840,17 +1874,17 @@ class TestLifecycleGuardNeverRaises:
         completions.mkdir(parents=True)
         zshrc = tmp_path / ".zshrc"
         zshrc.write_text(
-            f"fpath=({completions} /usr/local/share/zsh/site-functions $fpath)\n",
+            f"fpath=({_shell_path(completions)} /usr/local/share/zsh/site-functions $fpath)\n",
             encoding="utf-8",
         )
-        assert self._scan(f"source {zshrc}") is False
+        assert self._scan(f"source {_shell_path(zshrc)}") is False
 
 
     def test_directory_and_dev_null_fail_closed_not_crash(self, tmp_path):
         # Directories are not scripts (#86753). Devices stay fail-closed
         # where the OS actually exposes them (POSIX /dev/null).
         # The important contract is: verdict, not exception.
-        assert self._scan(f"bash {tmp_path}") is False
+        assert self._scan(f"bash {_shell_path(tmp_path)}") is False
         if os.name != "nt":
             assert self._scan("bash /dev/null") is True
 

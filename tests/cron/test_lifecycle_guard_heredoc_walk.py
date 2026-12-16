@@ -6,6 +6,8 @@ referenced scripts and ``sh -c`` payloads on the raw command, so a >1 MiB data p
 inside the Python body failed closed as an oversized "script".
 """
 
+import shlex
+
 import pytest
 
 from cron.lifecycle_guard import contains_gateway_lifecycle_command_or_referenced_script as guard
@@ -18,15 +20,15 @@ def _big_file(tmp_path):
 
 
 def test_inert_heredoc_body_path_not_walked_as_script(tmp_path):
-    big = _big_file(tmp_path)
+    big = _big_file(tmp_path).as_posix()
     command = f"python3 - <<'PY'\nfrom pathlib import Path\nprint(Path('{big}').stat().st_size)\nPY"
     assert guard(command, cwd=str(tmp_path)) is False
 
 
 def test_prefixed_inert_heredoc_body_path_not_walked_as_script(tmp_path):
-    big = _big_file(tmp_path)
+    big = _big_file(tmp_path).as_posix()
     command = (
-        f"cd {tmp_path} && python3 - <<'PY'\n"
+        f"cd {shlex.quote(tmp_path.as_posix())} && python3 - <<'PY'\n"
         f"from pathlib import Path\nprint(Path('{big}').stat().st_size)\nPY"
     )
     assert guard(command, cwd=str(tmp_path)) is False
@@ -34,15 +36,15 @@ def test_prefixed_inert_heredoc_body_path_not_walked_as_script(tmp_path):
 
 @pytest.mark.parametrize(("opener", "body", "blocked"), [
     # A wrapper or a downstream text filter does not change who consumes the body: python3.
-    ("timeout 600 python3 - <<'PY'", "d = open('{big}').read()", False),
-    ("python3 - <<'PY' 2>&1 | grep -v x", "d = open('{big}').read()", False),
-    ("nice -n 5 python3 - <<'PY' | head -n 3", "d = open('{big}').read()", False),
+    ("timeout 600 python3 - <<'PY'", "d = open({big!r}).read()", False),
+    ("python3 - <<'PY' 2>&1 | grep -v x", "d = open({big!r}).read()", False),
+    ("nice -n 5 python3 - <<'PY' | head -n 3", "d = open({big!r}).read()", False),
     # A shell owner, a shell downstream of the pipe, or a shell heredoc later on the line still is.
-    ("timeout 5 bash <<'PY'", "bash {big}", True),
-    ("python3 - <<'PY' | bash", "x = 1\nbash {big}", True),
-    ("python3 - <<'PY' | grep x | sh", "x = 1\nbash {big}", True),
-    ("python3 - <<'PY'; bash <<'SH'", "print(1)\nPY\nbash {big}\nSH", True),
-    ("env -S 'bash -s' python3 <<'PY'", "bash {big}", True),
+    ("timeout 5 bash <<'PY'", "bash {target}", True),
+    ("python3 - <<'PY' | bash", "x = 1\nbash {target}", True),
+    ("python3 - <<'PY' | grep x | sh", "x = 1\nbash {target}", True),
+    ("python3 - <<'PY'; bash <<'SH'", "print(1)\nPY\nbash {target}\nSH", True),
+    ("env -S 'bash -s' python3 <<'PY'", "bash {target}", True),
     ("cat <<'PY' | sort --compress-program=sh", "hermes gateway restart", True),
     ("timeout 600 python3 - <<'PY' 2>&1 | grep -v x", "import os\nos.system('hermes gateway restart')", True),
     # A later command on the line may run what the first one wrote, and a path-qualified filter is
@@ -54,8 +56,9 @@ def test_prefixed_inert_heredoc_body_path_not_walked_as_script(tmp_path):
 def test_heredoc_body_belongs_to_its_owner_through_wrappers_and_pipes(tmp_path, opener, body, blocked):
     """A wrapped (`timeout 600 python3 - <<'PY'`) or filter-piped Python heredoc that only reads a
     >1 MiB data file is not refused as an unscannable script; shell consumers still are."""
-    big = _big_file(tmp_path)
-    command = f"{opener}\n{body.format(big=big)}\n" + ("" if body.endswith("SH") else "PY")
+    big = _big_file(tmp_path).as_posix()
+    content = body.format(big=big, target=shlex.quote(big))
+    command = f"{opener}\n{content}\n" + ("" if body.endswith("SH") else "PY")
     assert guard(command, cwd=str(tmp_path)) is blocked
 
 
@@ -66,8 +69,8 @@ def test_allowlisted_name_function_heredoc_stays_visible(tmp_path):
 
 def test_unquoted_heredoc_body_path_still_walked(tmp_path):
     """An expansion-capable body is not provably inert: the walk still sees it and fails closed."""
-    big = _big_file(tmp_path)
-    assert guard(f"cat > /tmp/x <<EOF\n{big}\nEOF", cwd=str(tmp_path)) is True
+    big = _big_file(tmp_path).as_posix()
+    assert guard(f"cat > /tmp/x <<EOF\n{shlex.quote(big)}\nEOF", cwd=str(tmp_path)) is True
 
 
 class TestCodeConsumerBodyVisibleToLifecycleScan:
@@ -138,12 +141,12 @@ def test_mentioned_data_file_that_cannot_be_scanned_is_not_a_verdict(tmp_path, m
 
     try:
         for data in (minified, notes, db):
-            command = f"cd {tmp_path} && python3 - <<'PY'\nt = open('{data}', encoding='utf-8').read()\nPY"
+            command = f"cd {shlex.quote(tmp_path.as_posix())} && python3 - <<'PY'\nt = open({data.as_posix()!r}, encoding='utf-8').read()\nPY"
             assert guard(command, cwd=str(tmp_path), read_remote_script=remote) is False, data.name
         assert remote_misses  # the notes table was walked and its misses were bounded, not fatal
-        unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(f"bash {minified}")
+        unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(f"bash {shlex.quote(minified.as_posix())}")
         assert unsafe is True and "budget" in refusal
-        unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(f"bash {db}")
+        unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(f"bash {shlex.quote(db.as_posix())}")
         assert unsafe is True and "SQLite" in refusal
     finally:
         conn.close()
