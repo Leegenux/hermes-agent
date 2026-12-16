@@ -17,6 +17,7 @@ test lost the race fail on a port another file legitimately held.
 import asyncio
 import json
 import socket
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -48,9 +49,14 @@ def _document() -> dict:
     return json.loads(_DOCUMENT_PATH.read_text())
 
 def _set_interactive_stdin(monkeypatch, *, is_tty: bool = True) -> None:
-    mock_stdin = MagicMock()
-    mock_stdin.isatty.return_value = is_tty
-    monkeypatch.setattr("tools.mcp_oauth.sys.stdin", mock_stdin)
+    # The Windows console check also requires a real handle. Simulate the
+    # console boundary while retaining the manager's interactive policy.
+    if sys.platform == "win32":
+        monkeypatch.setattr("tools.mcp_oauth._stdin_is_console", lambda: is_tty)
+    else:
+        mock_stdin = MagicMock()
+        mock_stdin.isatty.return_value = is_tty
+        monkeypatch.setattr("tools.mcp_oauth.sys.stdin", mock_stdin)
 
 @pytest.fixture(autouse=True)
 def clean_port_state():
