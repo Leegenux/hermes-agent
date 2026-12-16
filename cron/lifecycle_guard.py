@@ -1097,7 +1097,9 @@ def _resolved_or_nothing(candidate: str, cwd: Optional[str]) -> Iterator[Path]:
     path = _expand_candidate_path(candidate)
     if path is None:
         return
-    if not path.is_absolute():
+    # A POSIX absolute reference already has a root. Adding a Windows cwd
+    # would irreversibly turn it into a drive path before the remote read.
+    if not path.is_absolute() and not candidate.startswith("/"):
         try:
             path = Path(cwd or Path.cwd()) / path
         except OSError:
@@ -1509,6 +1511,7 @@ def _contains_unsafe_gateway_action(
             if candidate_executed:
                 return _refuse_unreadable(budget, script_path, _unreadable_reason(script_path))
             continue
+        remote_parent = None
         if script_text is None and read_remote_script is not None:
             # Local path missing; the remote backend's output crosses the same trust boundary as a
             # local read — sanitize identically (binary skip + size fail-closed).
@@ -1516,8 +1519,14 @@ def _contains_unsafe_gateway_action(
                 if candidate_executed:
                     return _budget_exhausted(budget, "remote reads", depth)
                 break
+            # A POSIX backend's /workspace has a root but no drive on Windows.
+            # Resolving it on the host would prepend a drive to nested references.
+            remote_path = str(script_path)
+            if os.name == "nt" and script_path.root and not script_path.drive:
+                remote_path = script_path.as_posix()
+                remote_parent = script_path.parent.as_posix()
             script_text, unsafe = _sanitize_remote_script_text(
-                read_remote_script(str(script_path)), max_bytes=budget.bytes_remaining
+                read_remote_script(remote_path), max_bytes=budget.bytes_remaining
             )
             if unsafe:
                 if candidate_executed:
@@ -1530,7 +1539,7 @@ def _contains_unsafe_gateway_action(
         if not script_text:
             continue
         # Relative references inside a script resolve against that script's directory, not the cwd.
-        if recurse(script_text, _resolve_script_directory(str(resolved)) or cwd, candidate_executed):
+        if recurse(script_text, remote_parent or _resolve_script_directory(str(resolved)) or cwd, candidate_executed):
             return True
     return False
 
