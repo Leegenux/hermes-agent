@@ -82,6 +82,7 @@ _CAS_TRIES = 8
 def _db_path_for(parent_agent: Any = None) -> Any:
     """The profile store the parent's children write their transcripts to (its ``state.db`` path, or the scope of a
     storage handle), else this scope's profile; None in a managed worker, which owns no ledger."""
+    from agent.agent_init_session import stand_in_interface
     from agent.runtime_session_store import is_worker_process
     if is_worker_process():
         return None
@@ -89,6 +90,9 @@ def _db_path_for(parent_agent: Any = None) -> Any:
     db = getattr(parent_agent, "_session_db", None)
     if isinstance(db, Persistence):
         return db.scope
+    for store in (getattr(parent_agent, "persistence", None), stand_in_interface(db)):
+        if isinstance(store, Persistence) and not store.read_only:
+            return store.scope
     path = getattr(db, "db_path", None)
     if isinstance(path, (str, Path)):
         return Path(path)
@@ -264,7 +268,8 @@ def _spec(child: Any) -> Optional[dict[str, Any]]:
     route = build.get("route")
     return {"goal": build.get("goal"), "context": build.get("context"), "toolsets": build.get("toolsets"),
             "endpoint": list(build.get("endpoint") or ()), "model": getattr(child, "model", None),
-            "session_id": session_id, "route_request": getattr(route, "request", None)}
+            "session_id": session_id, "route_request": getattr(route, "request", None),
+            "root_session_id": build.get("root_session_id"), "profile_key": build.get("profile_key")}
 
 
 def record_start(run: Any) -> None:
@@ -714,6 +719,38 @@ def last_workspace(parent_agent: Any, sid: str) -> Optional[dict[str, Any]]:
         return None
     worktree = record.get("worktree") if isinstance(record.get("worktree"), dict) else None
     return {"cwd": cwd, "worktree": worktree if worktree and os.path.isdir(worktree.get("path") or "") else None}
+
+
+# ── same-tree durable membership ───────────────────────────────────────────
+def _norm_path(value: Any) -> Optional[str]:
+    if isinstance(value, (str, Path)) and str(value):
+        return os.path.normcase(os.path.abspath(os.path.expanduser(str(value))))
+    return None
+
+
+def _same_tree(record: dict[str, Any], root_session_id: str, profile_key: str) -> bool:
+    if str(record.get("root_session_id") or "") != str(root_session_id or ""):
+        return False
+    return _norm_path(record.get("profile_key")) == _norm_path(profile_key)
+
+
+def load_tree_member(parent_agent: Any, root_session_id: str, profile_key: str,
+                     sid: str) -> Optional[dict[str, Any]]:
+    """A durable child of *root_session_id* in *profile_key*, or None. This is the only
+    post-restart target source; a row from another tree/profile never resolves."""
+    record = _write(_db_path_for(parent_agent), lambda conn: _row(conn, sid))
+    if not record or not _same_tree(record, root_session_id, profile_key):
+        return None
+    return record
+
+
+def list_tree_members(parent_agent: Any, root_session_id: str, profile_key: str,
+                      limit: int = 64) -> list[dict[str, Any]]:
+    """Durable members of this root/profile that are still addressable, newest first."""
+    rows = _write(_db_path_for(parent_agent), lambda ledger: ledger.list_subagent_tree(
+        root_session_id=str(root_session_id), limit=limit)) or ()
+    return [dict(record, subagent_id=row.subagent_id) for row in rows
+            if _same_tree(record := _as_record(row), root_session_id, profile_key)]
 
 
 # ── worktree sweep pin ─────────────────────────────────────────────────────
