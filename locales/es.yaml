@@ -339,6 +339,7 @@ gateway:
   restart:
     in_progress: "⏳ El reinicio del gateway ya está en curso..."
     restarting: "♻ Reiniciando el gateway. Si no recibes notificación en 60 segundos, reinicia desde la consola con `hermes gateway restart`."
+    blocked: "⚠️ Not restarting: work is still running. Send `/restart force` to restart anyway — in-flight work is interrupted."
   resume:
     db_unavailable: "Base de datos de sesiones no disponible."
     parse_error: "⚠️ No se pudo analizar los argumentos de `/resume`: {error}.\nUsa comillas alrededor de títulos con espacios, por ejemplo: `/resume \"Proyecto A Plan\"`."
@@ -3561,6 +3562,7 @@ display:
     skill_action: "Skill {action}"
     label_updated: "{label} actualizado"
     skill_result: "Skill '{name}' {verb}{path}"
+    skill_size: "La skill '{name}' tiene {chars} caracteres; mueve los detalles a references/"
     skill_verb:
       created: "creada"
       rewritten: "reescrita"
