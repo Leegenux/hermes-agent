@@ -237,7 +237,8 @@ def _judge_answer(result: EntryCheck, raw: Any, model: str, client: Any, secrets
     """Verdict for an answered request: a provider error in the body, no usable completion, another
     model, or ready."""
     from agent import auxiliary_call_outcome as outcome
-    from agent.auxiliary_client import _recover_aux_response_message, _unwrap_data_envelope, extract_content_or_reasoning
+    from agent.auxiliary_client import _unwrap_data_envelope, extract_content_or_reasoning
+    from agent.auxiliary_codex_response import _recover_aux_response_message
     from agent.errors import InvalidProviderResponseError
     from agent.transports.chat_completions import is_router_timeout_shim
     provider = result.provider  # already lowercased by check_entry_static
