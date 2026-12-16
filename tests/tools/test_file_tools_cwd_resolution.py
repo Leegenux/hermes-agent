@@ -91,6 +91,22 @@ def test_absolute_terminal_cwd_used_verbatim(_isolated_cwd, monkeypatch):
     assert resolved == (workspace / "target.py")
 
 
+def _container_link(tmp_path, monkeypatch):
+    target = tmp_path / "host-project"
+    target.mkdir()
+    mount = tmp_path / "workspace-projects"
+    if os.name == "nt":
+        import _winapi
+
+        monkeypatch.chdir(tmp_path)
+        _winapi.CreateJunction(str(target), str(mount))
+    else:
+        mount.symlink_to(target, target_is_directory=True)
+    image_path = PurePosixPath(mount.as_posix().removeprefix(mount.drive))
+    assert Path(str(image_path)).resolve() == target.resolve()
+    return image_path
+
+
 def test_container_absolute_input_path_does_not_follow_host_symlink(tmp_path, monkeypatch):
     """Docker paths are sandbox-local and must not be host-dereferenced.
 
@@ -99,10 +115,8 @@ def test_container_absolute_input_path_does_not_follow_host_symlink(tmp_path, mo
     host rewrites the path before Docker sees it, making file tools and terminal
     disagree about where the file lives.
     """
-    host_project = tmp_path / "host-project"
-    host_project.mkdir()
-    container_mount = tmp_path / "workspace-projects"
-    container_mount.symlink_to(host_project, target_is_directory=True)
+    container_mount = _container_link(tmp_path, monkeypatch)
+    host_project = container_mount.parent / "host-project"
     monkeypatch.setattr(terminal_tool, "_get_env_config", lambda: {"env_type": "docker"})
     monkeypatch.setattr(terminal_tool, "_active_environments", {})
 
@@ -122,12 +136,11 @@ def test_container_path_normalization_uses_posix_path_syntax():
 
 def test_container_relative_path_keeps_container_cwd_symlink(tmp_path, monkeypatch):
     """Relative Docker paths should stay under the container cwd textually."""
-    host_project = tmp_path / "host-project"
-    host_project.mkdir()
-    container_mount = tmp_path / "workspace-projects"
-    container_mount.symlink_to(host_project, target_is_directory=True)
+    container_mount = _container_link(tmp_path, monkeypatch)
+    host_project = container_mount.parent / "host-project"
     monkeypatch.setattr(terminal_tool, "_get_env_config", lambda: {"env_type": "docker"})
     monkeypatch.setattr(terminal_tool, "_active_environments", {})
+    monkeypatch.setattr(terminal_tool, "_session_cwd", {})
     terminal_tool.record_session_cwd("default", str(container_mount))
 
     resolved = ftp._resolve_path_for_task("oilsands-sim/README.md", task_id="default")
@@ -162,8 +175,8 @@ def test_warning_fires_when_relative_path_escapes_workspace(_isolated_cwd, monke
     warn = ftp._path_resolution_warning("target.py", resolved_in_decoy, task_id="default")
 
     assert warn is not None
-    assert str(decoy) in warn
-    assert str(workspace) in warn
+    assert repr(str(resolved_in_decoy)) in warn
+    assert repr(str(workspace)) in warn
 
 
 # ── Fix C: sentinel TERMINAL_CWD + empty-registry worktree anchoring ─────────
@@ -194,7 +207,7 @@ def test_warning_fires_from_terminal_cwd_when_registry_empty(_isolated_cwd, monk
     warn = ftp._path_resolution_warning(escaping, resolved, task_id="default")
 
     assert warn is not None
-    assert str(workspace) in warn
+    assert repr(str(workspace)) in warn
 
 
 # ── Cross-session isolation: one session's cwd never leaks into another ──────

@@ -156,7 +156,8 @@ async def test_non_streamed_footer_is_sent_when_the_captioned_photo_failed(tmp_p
     await adapter._deliver_attachments(_event(), extracted, {}, anything_sent=False, record_delivery=outcomes.append)
 
     assert adapter.batches[-1][-1][1] == FOOTER
-    assert adapter.sent == [FOOTER]
+    assert adapter.sent.count(FOOTER) == 1
+    assert any(photo.name in message for message in adapter.sent if message != FOOTER)
 
     adapter.sent.clear()  # control: the photo landed, so no footer-only message
     adapter.send_multiple_images = _Adapter.send_multiple_images.__get__(adapter)
@@ -220,4 +221,4 @@ async def test_no_separate_footer_when_the_captioned_photo_is_queued_for_a_reupl
     await _streamed_turn(adapter, f"Here it is\nMEDIA:{photo}", FOOTER)
 
     assert [batch[-1][1] for batch in adapter.batches] == [FOOTER, FOOTER]
-    assert FOOTER not in adapter.sent
+    assert adapter.sent == []

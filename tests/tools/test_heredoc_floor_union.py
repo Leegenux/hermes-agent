@@ -168,7 +168,7 @@ def test_unterminated_heredoc_spam_is_linear():
     "curl -O " + "https://e.x/f " * 6000 + "\nf",
     "curl -O https://e.x/f;" * 4000,
     "curl -o f x" + ";bash -o pipefail g" * 8000,
-])
+], ids=["many-outputs", "many-separators", "many-urls", "many-transfers", "many-interpreters"])
 def test_download_then_run_rule_is_linear(command):
     # The whole detector is already ~1 s on these on main (other rules); time the new rule alone.
     rule = next(rx for rx, desc in DANGEROUS_PATTERNS_COMPILED if desc == "execute a just-downloaded file")

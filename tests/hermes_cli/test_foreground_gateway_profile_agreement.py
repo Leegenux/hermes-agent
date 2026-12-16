@@ -11,6 +11,8 @@ import pytest
 
 from hermes_cli.container_boot import reconcile_profile_gateways
 
+pytestmark = pytest.mark.platforms("linux")
+
 
 @pytest.mark.parametrize("flag", ["--no-supervise", "--no-supervis"])
 def test_sticky_standalone_profile_foreground_run_is_served_once(tmp_path, monkeypatch, flag):

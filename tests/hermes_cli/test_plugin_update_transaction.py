@@ -5,10 +5,21 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 
 import pytest
 
 from tests.pm.test_plugin_survival_contract import admission_env
+
+
+@pytest.fixture
+def tmp_path(tmp_path):
+    # The generated environment and plugin source paths can exceed MAX_PATH under pytest's node name.
+    if os.name != "nt":
+        yield tmp_path
+        return
+    with tempfile.TemporaryDirectory(prefix="pt-") as root:
+        yield Path(root)
 
 
 def _commit(repo, message):

@@ -25,6 +25,19 @@ import stage_apt_repo
 GPG_PRESENT = shutil.which("gpg") is not None
 
 
+@pytest.fixture
+def tmp_path(tmp_path):
+    # A SHA512 by-hash path adds 128 characters to an already deep repository tree.
+    if os.name != "nt":
+        yield tmp_path
+        return
+    # The runner nests TEMP several levels below the per-user temp directory.
+    local = os.getenv("LOCALAPPDATA")
+    base = Path(local) / "Temp" if local else None
+    with tempfile.TemporaryDirectory(prefix="apt-", dir=base if base and base.is_dir() else None) as root:
+        yield Path(root)
+
+
 def make_deb(path: Path, package: str, version: str, arch: str = "aarch64", compression: str = "gz") -> None:
     build_deb(path, {"Package": package, "Version": version, "Architecture": arch,
                      "Maintainer": "Test <test@example.com>", "Description": f"test package {package}"},

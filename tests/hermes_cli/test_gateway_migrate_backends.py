@@ -106,6 +106,11 @@ class FakeHost:
 def host(monkeypatch, tmp_path):
     fake = FakeHost()
     monkeypatch.setattr(subprocess, "run", fake.run)
+    if sys.platform == 'win32':
+        # WMIC bypasses subprocess.run and its fallback inspects live processes.
+        monkeypatch.setattr('hermes_cli.dashboard_procs._iter_process_table',
+                            lambda: [(pid, shlex.join(row[1])) for pid, row in fake.procs.items()])
+        monkeypatch.setattr('hermes_cli.gateway_migrate_backends_windows.wmic_missing', lambda: False)
     monkeypatch.setattr(main_dashboard, "_pid_unified_cgroup_entries",
                         lambda pid: iter([fake.cgroups[pid]] if pid in fake.cgroups else []))
     monkeypatch.setattr(main_dashboard, "_dashboard_cmdline_for_pid",
@@ -177,8 +182,14 @@ def test_systemd_units_by_mainpid_with_scope_path_and_nix_detection(host, no_wri
     assert any("hermes-web.service" in n for n in web.notes)
 
 
-def test_cgroup_without_mainpid_is_not_claimed_by_the_unit(host, no_writes):
+def test_cgroup_without_mainpid_is_not_claimed_by_the_unit(host, no_writes, monkeypatch):
     """A dashboard started from a shell inside some unit's cgroup is not that unit's backend."""
+    if sys.platform == 'win32':
+        # The cgroup case requires a POSIX parent lookup, absent on Windows.
+        monkeypatch.setattr(gmb, 'os_family', lambda: 'linux')
+        monkeypatch.setattr(gw, '_ensure_user_systemd_env', lambda: None)
+        monkeypatch.setattr('hermes_cli.dashboard_procs._process_ppid',
+                            lambda pid: host.procs[pid][0] if pid in host.procs else None)
     host.proc(4201, _argv("dashboard", "--port", "9119"), ppid=4200,
               cgroup="/user.slice/user-1000.slice/user@1000.service/app.slice/tmux.service")
     host.proc(4200, ["bash"], ppid=900)
