@@ -6,6 +6,8 @@ stamped (boot used to skip it as below the support floor) or first stamped by an
 never reaches that step, so the move happens at its first stamp instead, exactly once.
 """
 
+from pathlib import Path
+
 import hermes_yaml as yaml
 import pytest
 
@@ -15,7 +17,7 @@ _AB_ENV = ("AGENT_BROWSER_EXECUTABLE_PATH", "AGENT_BROWSER_PROFILE", "AGENT_BROW
            "AGENT_BROWSER_HEADED", "AGENT_BROWSER_ENGINE")
 _LEGACY = ("AGENT_BROWSER_ENGINE=lightpanda\nAGENT_BROWSER_PROFILE=/probe/chrome-profile\n"
            "AGENT_BROWSER_HEADED=true\n")
-_KEPT = {"engine": "lightpanda", "headed": True, "user_data_dir": "/probe/chrome-profile"}
+_KEPT = {"engine": "lightpanda", "headed": True, "user_data_dir": str(Path('/probe/chrome-profile').absolute())}
 _LATEST = DEFAULT_CONFIG["_config_version"]
 
 
@@ -102,7 +104,7 @@ def test_the_retained_env_is_converted_once_never_over_later_edits(tmp_path, mon
     _boot()
     migrate_config(interactive=False, quiet=True)
     _first_save()
-    assert _runtime() == {"engine": "auto", "headed": False, "user_data_dir": "/mine"}
+    assert _runtime() == {"engine": "auto", "headed": False, "user_data_dir": str(Path('/mine').absolute())}
 
 
 @pytest.mark.parametrize("case", ["missing", "unstamped"])
