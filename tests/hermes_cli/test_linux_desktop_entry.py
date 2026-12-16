@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import shlex
 import stat
 import struct
 import sys
@@ -15,14 +16,26 @@ import pytest
 from hermes_cli import linux_desktop_entry as lde
 
 
+def _set_home(monkeypatch, home):
+    monkeypatch.setenv("HOME", str(home))
+    if os.name == "nt":
+        monkeypatch.setenv("USERPROFILE", str(home))
+
+
+def _checkout_shim(root):
+    return f'#!/usr/bin/env bash\nexec "{root}/venv/bin/python" "{root}/hermes" "$@"\n'
+
+
 @pytest.fixture
 def xdg_home(tmp_path, monkeypatch) -> Path:
     data_home = tmp_path / "xdg-data"
     monkeypatch.setenv("XDG_DATA_HOME", str(data_home))
     # Isolate the known-wrapper probe too: tests must never see the real
     # ~/.local/bin/hermes on the dev machine.
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setattr(lde.sys, "platform", "linux")
+    _set_home(monkeypatch, tmp_path)
+    # Keep other modules (including Gateway file locking) on the actual OS.
+    if not sys.platform.startswith(("linux", "freebsd", "openbsd", "netbsd")):
+        monkeypatch.setattr(lde, "is_supported", lambda: True)
     return data_home
 
 
@@ -85,8 +98,9 @@ def test_install_writes_entry_with_absolute_exec_and_icon(
 
     # Exec must be the absolute path of the resolved binary. The launcher
     # runs with a minimal PATH, so a bare `hermes` would not resolve.
-    assert values["Exec"] == f"{hermes_bin} desktop"
-    assert Path(values["Exec"].split(" ")[0]).is_absolute()
+    args = shlex.split(values["Exec"])
+    assert args == [str(hermes_bin), "desktop"]
+    assert Path(args[0]).is_absolute()
 
     # Icon must be an absolute path to the real icon in the checkout.
     icon_path = Path(values["Icon"])
@@ -154,6 +168,16 @@ def test_install_icon_copy_failure_falls_back_to_absolute(
 
 def test_installed_entry_is_executable(tmp_path, xdg_home, monkeypatch):
     root = _make_project(tmp_path)
+    # NTFS does not persist POSIX execute bits. Observe the actual chmod request there.
+    if os.name == "nt":
+        modes = {}
+        chmod = Path.chmod
+
+        def record_mode(path, mode, **kwargs):
+            chmod(path, mode, **kwargs)
+            modes[path] = mode
+
+        monkeypatch.setattr(Path, "chmod", record_mode)
     monkeypatch.setattr(
         "hermes_cli.relaunch.resolve_hermes_bin", lambda: "/usr/bin/hermes"
     )
@@ -161,7 +185,9 @@ def test_installed_entry_is_executable(tmp_path, xdg_home, monkeypatch):
 
     entry = lde.install_desktop_entry(root)
 
-    assert entry.stat().st_mode & stat.S_IXUSR
+    assert entry.is_file()
+    mode = modes[entry] if os.name == "nt" else entry.stat().st_mode
+    assert mode & stat.S_IXUSR
 
 
 def test_exec_falls_back_to_interpreter_module(tmp_path, xdg_home, monkeypatch):
@@ -173,7 +199,7 @@ def test_exec_falls_back_to_interpreter_module(tmp_path, xdg_home, monkeypatch):
     exec_line = _parse(entry.read_text(encoding="utf-8"))["Exec"]
 
     assert exec_line.endswith("-m hermes_cli.main desktop")
-    assert Path(exec_line.split(" ")[0]).is_absolute()
+    assert Path(shlex.split(exec_line)[0]).is_absolute()
 
 
 # #90292: the shell installer's bash wrapper makes argv[0] the repo `hermes`
@@ -202,9 +228,7 @@ def test_exec_prefixes_interpreter_for_env_shebang_python_script(
     exec_line = _parse(entry.read_text(encoding="utf-8"))["Exec"]
 
     interpreter = os.path.abspath(sys.executable)
-    assert exec_line.split(" ")[0].strip('"') == interpreter
-    assert str(hermes_bin) in exec_line
-    assert exec_line.endswith("desktop")
+    assert shlex.split(exec_line) == [interpreter, str(hermes_bin), "desktop"]
 
 
 def test_exec_leaves_shell_wrapper_launchers_alone(tmp_path, xdg_home, monkeypatch):
@@ -224,7 +248,7 @@ def test_exec_leaves_shell_wrapper_launchers_alone(tmp_path, xdg_home, monkeypat
     exec_line = _parse(entry.read_text(encoding="utf-8"))["Exec"]
 
     # A bash wrapper execs the venv python itself — no interpreter prefix.
-    assert exec_line == f"{hermes_bin} desktop"
+    assert shlex.split(exec_line) == [str(hermes_bin), "desktop"]
 
 
 def test_exec_leaves_venv_shebang_scripts_alone(tmp_path, xdg_home, monkeypatch):
@@ -246,7 +270,7 @@ def test_exec_leaves_venv_shebang_scripts_alone(tmp_path, xdg_home, monkeypatch)
 
     # Console-script with the venv's own interpreter in the shebang: correct
     # as-is, prefixing would only add noise.
-    assert exec_line == f"{hermes_bin} desktop"
+    assert shlex.split(exec_line) == [str(hermes_bin), "desktop"]
 
 
 # The persisted entry must be launch-context independent: whatever process
@@ -294,7 +318,7 @@ def test_exec_converges_from_repo_script_argv0_to_installed_wrapper(
 
     # Converged on the durable wrapper — NOT the repo script, and NOT an
     # interpreter-prefixed form pinning sys.executable.
-    assert exec_line == f"{wrapper} desktop"
+    assert shlex.split(exec_line) == [str(wrapper), "desktop"]
 
 
 def test_exec_never_persists_a_bare_interpreter_command(
@@ -324,13 +348,13 @@ def test_exec_never_persists_a_bare_interpreter_command(
     entry = lde.install_desktop_entry(root)
     exec_line = _parse(entry.read_text(encoding="utf-8"))["Exec"]
 
-    first_token = exec_line.split(" ")[0].strip('"')
+    first_token = shlex.split(exec_line)[0]
     assert Path(first_token) != interpreter
     assert not (
         Path(first_token).name.startswith("python")
         and "desktop" in exec_line.split(" ", 1)[1]
     ), f"persisted an unrunnable bare-interpreter Exec: {exec_line}"
-    assert exec_line == f"{wrapper} desktop"
+    assert shlex.split(exec_line) == [str(wrapper), "desktop"]
 
 
 def test_exec_keeps_resolver_fallback_when_no_wrapper_on_path(
@@ -369,8 +393,8 @@ def test_exec_keeps_resolver_fallback_when_no_wrapper_on_path(
     # The runnable module fallback — NOT the bare repo script (its env
     # shebang would escape the venv under a DE) and NOT `<python> desktop`.
     assert exec_line.endswith("-m hermes_cli.main desktop")
-    assert Path(exec_line.split(" ")[0].strip('"')).is_absolute()
-    assert str(repo_script) not in exec_line
+    assert Path(shlex.split(exec_line)[0]).is_absolute()
+    assert str(repo_script) not in shlex.split(exec_line)
 
 
 def test_exec_uses_known_wrapper_when_path_lookup_misses(
@@ -398,12 +422,9 @@ def test_exec_uses_known_wrapper_when_path_lookup_misses(
     # the writing checkout).
     known_wrapper = tmp_path / "known-home" / ".local" / "bin" / "hermes"
     known_wrapper.parent.mkdir(parents=True)
-    known_wrapper.write_text(
-        f'#!/usr/bin/env bash\nexec {root / "venv" / "bin" / "python"} {root / "hermes"} "$@"\n',
-        encoding="utf-8",
-    )
+    known_wrapper.write_text(_checkout_shim(root), encoding="utf-8")
     known_wrapper.chmod(0o755)
-    monkeypatch.setenv("HOME", str(tmp_path / "known-home"))
+    _set_home(monkeypatch, tmp_path / "known-home")
 
     _argv0_context(monkeypatch, str(repo_script))
     monkeypatch.setattr("shutil.which", lambda name: None)
@@ -418,7 +439,7 @@ def test_exec_uses_known_wrapper_when_path_lookup_misses(
     exec_line = _parse(entry.read_text(encoding="utf-8"))["Exec"]
 
     # The probe found the wrapper despite the PATH miss.
-    assert exec_line == f"{known_wrapper} desktop"
+    assert shlex.split(exec_line) == [str(known_wrapper), "desktop"]
 
 
 def test_exec_never_persists_a_checkout_internal_path_hit(tmp_path, xdg_home, monkeypatch):
@@ -445,12 +466,9 @@ def test_exec_never_persists_a_checkout_internal_path_hit(tmp_path, xdg_home, mo
 
     known_wrapper = tmp_path / "path-home" / ".local" / "bin" / "hermes"
     known_wrapper.parent.mkdir(parents=True)
-    known_wrapper.write_text(
-        f'#!/usr/bin/env bash\nexec {root / "venv" / "bin" / "python"} {root / "hermes"} "$@"\n',
-        encoding="utf-8",
-    )
+    known_wrapper.write_text(_checkout_shim(root), encoding="utf-8")
     known_wrapper.chmod(0o755)
-    monkeypatch.setenv("HOME", str(tmp_path / "path-home"))
+    _set_home(monkeypatch, tmp_path / "path-home")
 
     # The hand-off's resolver chain: argv[0] = venv console script; with
     # argv[0] hidden, the PATH rerun yields the SAME script.
@@ -465,8 +483,8 @@ def test_exec_never_persists_a_checkout_internal_path_hit(tmp_path, xdg_home, mo
     assert entry is not None
     exec_line = _parse(entry.read_text(encoding="utf-8"))["Exec"]
 
-    assert exec_line == f"{known_wrapper} desktop"
-    assert str(venv_script) not in exec_line
+    assert shlex.split(exec_line) == [str(known_wrapper), "desktop"]
+    assert str(venv_script) not in shlex.split(exec_line)
 
     # …and the same context a second time re-renders byte-identical content:
     # the no-op guard then skips the rewrite entirely (no write, no rescan).
@@ -501,10 +519,7 @@ def test_exec_skips_managed_environment_cli_without_desktop(
 
     known_wrapper = tmp_path / ".local" / "bin" / "hermes"
     known_wrapper.parent.mkdir(parents=True)
-    known_wrapper.write_text(
-        f'#!/usr/bin/env bash\nexec {root / "venv" / "bin" / "python"} {root / "hermes"} "$@"\n',
-        encoding="utf-8",
-    )
+    known_wrapper.write_text(_checkout_shim(root), encoding="utf-8")
     known_wrapper.chmod(0o755)
 
     def fake_resolve():
@@ -518,8 +533,8 @@ def test_exec_skips_managed_environment_cli_without_desktop(
     assert entry is not None
     exec_line = _parse(entry.read_text(encoding="utf-8"))["Exec"]
 
-    assert exec_line == f"{known_wrapper} desktop"
-    assert str(managed) not in exec_line
+    assert shlex.split(exec_line) == [str(known_wrapper), "desktop"]
+    assert str(managed) not in shlex.split(exec_line)
 
 
 def test_exec_finds_known_wrapper_when_resolver_has_no_candidate(
@@ -542,12 +557,9 @@ def test_exec_finds_known_wrapper_when_resolver_has_no_candidate(
 
     known_wrapper = tmp_path / "cold-home" / ".local" / "bin" / "hermes"
     known_wrapper.parent.mkdir(parents=True)
-    known_wrapper.write_text(
-        f'#!/usr/bin/env bash\nexec {root / "venv" / "bin" / "python"} {root / "hermes"} "$@"\n',
-        encoding="utf-8",
-    )
+    known_wrapper.write_text(_checkout_shim(root), encoding="utf-8")
     known_wrapper.chmod(0o755)
-    monkeypatch.setenv("HOME", str(tmp_path / "cold-home"))
+    _set_home(monkeypatch, tmp_path / "cold-home")
 
     # argv[0] is not an executable path at all — the resolver's own chain
     # yields None with or without argv[0].
@@ -560,7 +572,7 @@ def test_exec_finds_known_wrapper_when_resolver_has_no_candidate(
     assert entry is not None
     exec_line = _parse(entry.read_text(encoding="utf-8"))["Exec"]
 
-    assert exec_line == f"{known_wrapper} desktop"
+    assert shlex.split(exec_line) == [str(known_wrapper), "desktop"]
 
     # …and the SAME context a second time re-renders byte-identical content:
     # the no-op guard in install_desktop_entry then skips the rewrite.
@@ -601,7 +613,7 @@ def test_exec_rejects_known_wrapper_from_another_checkout(
         encoding="utf-8",
     )
     foreign_wrapper.chmod(0o755)
-    monkeypatch.setenv("HOME", str(tmp_path / "known-home"))
+    _set_home(monkeypatch, tmp_path / "known-home")
 
     _argv0_context(monkeypatch, str(repo_script))
     monkeypatch.setattr("shutil.which", lambda name: None)
@@ -616,7 +628,7 @@ def test_exec_rejects_known_wrapper_from_another_checkout(
     exec_line = _parse(entry.read_text(encoding="utf-8"))["Exec"]
 
     # The foreign wrapper was rejected; the runnable module fallback won.
-    assert str(foreign_wrapper) not in exec_line
+    assert str(foreign_wrapper) not in shlex.split(exec_line)
     assert exec_line.endswith("-m hermes_cli.main desktop")
 
 
@@ -661,14 +673,14 @@ def test_known_wrapper_candidates_cover_installer_layouts(
     """
 
     sentinel_home = "/home/__sentinel_home__"
-    monkeypatch.setenv("HOME", sentinel_home)
+    _set_home(monkeypatch, sentinel_home)
     for key, value in env_overrides.items():
         if key == "__EUID0__":
-            monkeypatch.setattr(lde.os, "geteuid", lambda: 0 if value == "1" else 1000)
+            monkeypatch.setattr(lde.os, "geteuid", lambda: 0 if value == "1" else 1000, raising=False)
         else:
             monkeypatch.setenv(key, value)
 
-    candidates = [str(c) for c in lde._known_wrapper_candidates()]
+    candidates = [c.as_posix() for c in lde._known_wrapper_candidates()]
 
     expected_resolved = expected.replace("HOME-SET-BY-TEST", sentinel_home)
     assert expected_resolved in candidates
@@ -983,9 +995,9 @@ def test_exec_falls_back_to_running_interpreter_when_probe_fails(
     # Runnable module form under the RUNNING interpreter - never the
     # unprobeable ELF fake, never a bare "<python> desktop".
     assert exec_line.endswith("-m hermes_cli.main desktop")
-    first = exec_line.split(" ")[0].strip('"')
+    first = shlex.split(exec_line)[0]
     assert first == os.path.abspath(sys.executable)
-    assert str(interpreter) not in exec_line
+    assert str(interpreter) not in shlex.split(exec_line)
 
 
 @pytest.mark.parametrize(
@@ -1158,7 +1170,7 @@ def test_probe_skips_wrapper_with_escaping_python_shebang(
         encoding="utf-8",
     )
     broken_wrapper.chmod(0o755)
-    monkeypatch.setenv("HOME", str(xdg_home))
+    _set_home(monkeypatch, xdg_home)
     _argv0_context(monkeypatch, str(repo_script))
     monkeypatch.setattr("shutil.which", lambda name: None)
 
@@ -1171,7 +1183,7 @@ def test_probe_skips_wrapper_with_escaping_python_shebang(
     entry = lde.install_desktop_entry(root)
     exec_line = _parse(entry.read_text(encoding="utf-8"))["Exec"]
 
-    assert str(broken_wrapper) not in exec_line
+    assert str(broken_wrapper) not in shlex.split(exec_line)
     assert exec_line.endswith("-m hermes_cli.main desktop")
 
 
@@ -1186,13 +1198,9 @@ def test_probe_accepts_shell_launcher_wrapper(tmp_path, xdg_home, monkeypatch):
 
     good_wrapper = xdg_home / ".local" / "bin" / "hermes"
     good_wrapper.parent.mkdir(parents=True)
-    good_wrapper.write_text(
-        f"#!/usr/bin/env bash\nexec {root / 'venv' / 'bin' / 'python'} "
-        f'{root / "hermes"} "$@"\n',
-        encoding="utf-8",
-    )
+    good_wrapper.write_text(_checkout_shim(root), encoding="utf-8")
     good_wrapper.chmod(0o755)
-    monkeypatch.setenv("HOME", str(xdg_home))
+    _set_home(monkeypatch, xdg_home)
     _argv0_context(monkeypatch, str(repo_script))
     monkeypatch.setattr("shutil.which", lambda name: None)
 
@@ -1204,7 +1212,7 @@ def test_probe_accepts_shell_launcher_wrapper(tmp_path, xdg_home, monkeypatch):
 
     entry = lde.install_desktop_entry(root)
     exec_line = _parse(entry.read_text(encoding="utf-8"))["Exec"]
-    assert exec_line == f"{good_wrapper} desktop"
+    assert shlex.split(exec_line) == [str(good_wrapper), "desktop"]
 
 
 def test_install_icon_handles_truncated_png_header(tmp_path, xdg_home, monkeypatch):
@@ -1393,16 +1401,18 @@ def test_capability_unknown_shapes_pass(tmp_path):
     assert lde._can_serve_desktop(str(native)) is None
 
 
-def test_capability_follows_wrapper_to_its_target(tmp_path):
+def test_capability_follows_wrapper_to_its_target(tmp_path, monkeypatch):
+    # POSIX shell wrappers contain rooted paths. Use the fixture's drive on Windows.
+    monkeypatch.chdir(tmp_path)
     env_tree = _env_shaped_tree(tmp_path)
     full_tree = _full_tree(tmp_path)
     bad_wrapper = _write_script(
         tmp_path / "shims" / "hermes",
-        f'#!/usr/bin/env bash\nexec "{env_tree}/venv/bin/hermes" "$@"\n',
+        f'#!/usr/bin/env bash\nexec "{env_tree.as_posix().removeprefix(env_tree.drive)}/venv/bin/hermes" "$@"\n',
     )
     good_wrapper = _write_script(
         tmp_path / "shims" / "hermes-good",
-        f'#!/usr/bin/env bash\nexec "{full_tree}/venv/bin/hermes" "$@"\n',
+        f'#!/usr/bin/env bash\nexec "{full_tree.as_posix().removeprefix(full_tree.drive)}/venv/bin/hermes" "$@"\n',
     )
     assert lde._can_serve_desktop(str(bad_wrapper)) is False
     assert lde._can_serve_desktop(str(good_wrapper)) is True
@@ -1431,7 +1441,7 @@ def test_install_skips_write_when_exec_provably_cannot_serve_desktop(tmp_path, x
     monkeypatch.setattr(
         lde,
         "resolve_exec_command",
-        lambda project_root=None: f"{env_tree / 'venv' / 'bin' / 'hermes'} desktop",
+        lambda project_root=None: shlex.join([str(env_tree / 'venv' / 'bin' / 'hermes'), 'desktop']),
     )
     monkeypatch.setattr(lde, "refresh_desktop_databases", lambda _dir: [])
 
@@ -1450,7 +1460,7 @@ def test_install_leaves_existing_entry_untouched_when_exec_incapable(tmp_path, x
     monkeypatch.setattr(
         lde,
         "resolve_exec_command",
-        lambda project_root=None: f"{env_tree / 'venv' / 'bin' / 'hermes'} desktop",
+        lambda project_root=None: shlex.join([str(env_tree / 'venv' / 'bin' / 'hermes'), 'desktop']),
     )
     monkeypatch.setattr(lde, "refresh_desktop_databases", lambda _dir: [])
 
@@ -1484,7 +1494,7 @@ def test_install_through_wrapper_when_primary_is_incapable(tmp_path, xdg_home, m
 
     entry = lde.install_desktop_entry(root)
     assert entry == lde.desktop_entry_path()
-    assert _parse(entry.read_text(encoding="utf-8"))["Exec"] == f"{wrapper} desktop"
+    assert shlex.split(_parse(entry.read_text(encoding="utf-8"))["Exec"]) == [str(wrapper), "desktop"]
 
 
 # #126009: the persisted launcher is a menu/taskbar click — a launch, not a

@@ -53,13 +53,21 @@ def test_historical_payload_maps_to_takeover_request_schema(tmp_path, desktop, r
     # The retired updater reaches the takeover through the NEW tree's hand-off module; this
     # checkout is the whole tree the child sees (CI has no editable finder for the source).
     shutil.copy2(source / "hermes_cli/update_handoff.py", package / "update_handoff.py")
+    if os.name == "nt":
+        # No project venv in this historical checkout. Exercise the interpreter fallback.
+        (package / "_launchers.py").write_text("def _is_windows(): return True\n", encoding="utf-8")
+        (root / "pm").mkdir()
+        (root / "pm/__init__.py").write_text("", encoding="utf-8")
+        (root / "pm/environments.py").write_text(
+            "def venv_python(*args, **kwargs): raise AssertionError('no venv')\n", encoding="utf-8")
     # write_handoff resolves the home through hermes_constants; the child tree is the whole
     # sys.path (CI has no editable finder), so give it the names the hand-off reads (the
     # payload lands beside the receipts in the ROOT home, which is HERMES_HOME here).
     (root / "hermes_constants.py").write_text(
         "import os\nfrom pathlib import Path\n"
         "def get_hermes_home():\n    return Path(os.environ['HERMES_HOME'])\n"
-        "get_default_hermes_root = get_hermes_home\n", encoding="utf-8",
+        "get_default_hermes_root = get_hermes_home\n"
+        "def project_venv_dir(root): return None\n", encoding="utf-8",
     )
     program = root / "historical.py"
     program.write_text(
@@ -632,11 +640,27 @@ def test_a_takeover_debt_another_profile_cannot_see_is_never_silent(tmp_path, mo
     monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(lock_dir))
     monkeypatch.setenv("HERMES_HOME", str(homes["coder"]))
     monkeypatch.setattr(_update_takeover, "_head_sha", lambda _root: "a" * 40)
-    lock_dir.chmod(0o500)
-    try:
-        _update_takeover._arm_fleet_obligation(tmp_path)
-    finally:
-        lock_dir.chmod(0o700)
+    if os.name == "nt":
+        # Windows directory chmod does not deny writes. Hold the existing host file
+        # without sharing so the real atomic replacement cannot succeed.
+        import _winapi
+        from hermes_cli.update_host_obligation import host_obligation_path
+
+        record = host_obligation_path()
+        assert record.parent == lock_dir
+        record.write_bytes(b'{}')
+        handle = _winapi.CreateFile(str(record), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0)
+        try:
+            _update_takeover._arm_fleet_obligation(tmp_path)
+        finally:
+            _winapi.CloseHandle(handle)
+        assert record.read_bytes() == b'{}'
+    else:
+        lock_dir.chmod(0o500)
+        try:
+            _update_takeover._arm_fleet_obligation(tmp_path)
+        finally:
+            lock_dir.chmod(0o700)
 
     assert (homes["coder"] / "fleet_restart_pending").is_file()
     assert "hermes gateway restart" in capsys.readouterr().err
