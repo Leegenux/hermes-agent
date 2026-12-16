@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -106,13 +106,22 @@ function start(artifact: string, userData: string, quitBeforeReveal = false) {
     },
     async quit(): Promise<void> {
       writeFileSync(commandFile, 'quit')
-      await Promise.race([
-        exited,
-        new Promise<never>((_, reject) => {
-          const timer = setTimeout(() => reject(new Error(`Fixture did not quit: ${output}`)), 10_000)
-          timer.unref()
-        })
-      ])
+      // Windows can spend several seconds shutting down Chromium under parallel build load.
+      const timeout = process.platform === 'win32' ? 30_000 : 10_000
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          exited,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`Fixture did not quit: ${output}`)), timeout)
+          })
+        ])
+      } finally {
+        clearTimeout(timer)
+      }
+      expect(child.exitCode).toBe(0)
+      await this.event('clean-exit')
+      await this.event('quit')
     }
   }
 }
@@ -128,11 +137,7 @@ describe.skipIf(!nativeAvailable)('native Electron locking and persisted NVIDIA 
       if (child.pid && child.exitCode === null && child.signalCode === null) {
         const exited = new Promise<void>(resolve => child.once('exit', () => resolve()))
 
-        if (process.platform === 'win32') {
-          execFileSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' })
-        } else {
-          child.kill('SIGKILL')
-        }
+        child.kill('SIGKILL')
 
         await exited
       }
