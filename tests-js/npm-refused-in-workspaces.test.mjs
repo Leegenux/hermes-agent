@@ -61,10 +61,13 @@ test.each(folders)('npm refuses to install or lock inside %s', workspace => {
 // Tools and MCP servers started with a workspace folder as their cwd go through npx.
 test.each(folders)('npm exec (npx) and npm run still work inside %s', workspace => {
   const cwd = folder(workspace)
-  for (const args of [['exec', '--', 'node', '--version'], ['run']]) {
+  // Execute the installed Node binary directly. On Windows npm otherwise treats `node`
+  // as a registry package when it finds node.exe but no node.cmd.
+  const command = process.platform === 'win32' ? '"node --version"' : 'node --version'
+  for (const args of [['exec', '--call', command], ['run']]) {
     const run = npm(cwd, args)
     expect(run.error).toBeUndefined()
     expect(run.stderr).not.toMatch(/EBADENGINE|EBADDEVENGINES/)
-    expect(run.status).toBe(0)
+    expect(run.status, `npm ${args.join(' ')}\n${run.stderr}`).toBe(0)
   }
 }, 60_000)

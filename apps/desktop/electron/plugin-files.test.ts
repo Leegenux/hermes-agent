@@ -18,6 +18,20 @@ let vault: string
 let trashed: string[]
 let files: PluginFiles
 
+function linkDirectory(target: string, link: string): void {
+  fs.symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir')
+}
+
+function tryLinkFile(target: string, link: string): boolean {
+  try {
+    fs.symlinkSync(target, link, 'file')
+    return true
+  } catch (error) {
+    if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error
+    return false
+  }
+}
+
 const make = () =>
   createPluginFiles({
     userDataDir: () => userData,
@@ -92,7 +106,7 @@ describe('grants', () => {
 
   it('refuses to grant a symlink that resolves into the Hermes home', async () => {
     const link = path.join(scratch, 'innocent')
-    fs.symlinkSync(hermesHome, link)
+    linkDirectory(hermesHome, link)
 
     expect(await files.addGrant('plexus', link)).toMatchObject({ ok: false, error: 'protected' })
   })
@@ -122,7 +136,7 @@ describe('grants', () => {
   it('refuses a grant whose folder was swapped for a link into the Hermes home', async () => {
     const id = await grantVault()
     fs.rmSync(vault, { recursive: true })
-    fs.symlinkSync(hermesHome, vault)
+    linkDirectory(hermesHome, vault)
 
     expect(await files.run('plexus', { op: 'readText', folder: id, path: '.env' })).toMatchObject({ ok: false })
     expect(await files.run('plexus', { op: 'list', folder: id, path: '' })).toMatchObject({ ok: false })
@@ -153,9 +167,11 @@ describe('path containment', () => {
     expect(fs.readFileSync(path.join(hermesHome, 'config.yaml'), 'utf8')).toBe('model: x\n')
   })
 
-  it('refuses to read through a symlinked file that points outside the folder', async () => {
+  it('refuses to read through a symlinked file that points outside the folder', async ({ skip }) => {
     const id = await grantVault()
-    fs.symlinkSync(path.join(hermesHome, '.env'), path.join(vault, 'notes', 'leak.md'))
+    if (!tryLinkFile(path.join(hermesHome, '.env'), path.join(vault, 'notes', 'leak.md'))) {
+      return skip('Windows account cannot create file symlinks')
+    }
 
     expect(await files.run('plexus', { op: 'readText', folder: id, path: 'notes/leak.md' })).toMatchObject({
       ok: false,
@@ -169,10 +185,10 @@ describe('path containment', () => {
 
   it('refuses to write through a symlinked file or folder that points outside', async () => {
     const id = await grantVault()
-    fs.symlinkSync(path.join(hermesHome, 'config.yaml'), path.join(vault, 'cfg.md'))
-    fs.symlinkSync(hermesHome, path.join(vault, 'home'))
+    const fileLink = tryLinkFile(path.join(hermesHome, 'config.yaml'), path.join(vault, 'cfg.md'))
+    linkDirectory(hermesHome, path.join(vault, 'home'))
 
-    for (const rel of ['cfg.md', 'home/config.yaml', 'home/new.md']) {
+    for (const rel of [...(fileLink ? ['cfg.md'] : []), 'home/config.yaml', 'home/new.md']) {
       expect(await files.run('plexus', { op: 'writeText', folder: id, path: rel, text: 'pwned' })).toMatchObject({
         ok: false,
         error: 'outside-folder'
@@ -183,10 +199,12 @@ describe('path containment', () => {
     expect(fs.existsSync(path.join(hermesHome, 'new.md'))).toBe(false)
   })
 
-  it('refuses a dangling symlink instead of creating its target', async () => {
+  it('refuses a dangling symlink instead of creating its target', async ({ skip }) => {
     const id = await grantVault()
     const outside = path.join(scratch, 'created-outside.md')
-    fs.symlinkSync(outside, path.join(vault, 'dangling.md'))
+    if (!tryLinkFile(outside, path.join(vault, 'dangling.md'))) {
+      return skip('Windows account cannot create file symlinks')
+    }
 
     expect(
       await files.run('plexus', { op: 'writeText', folder: id, path: 'dangling.md', text: 'x' })
@@ -196,7 +214,7 @@ describe('path containment', () => {
 
   it('refuses listing, renaming and trashing through a symlinked folder into the Hermes home', async () => {
     const id = await grantVault()
-    fs.symlinkSync(hermesHome, path.join(vault, 'home'))
+    linkDirectory(hermesHome, path.join(vault, 'home'))
 
     expect(await files.run('plexus', { op: 'list', folder: id, path: 'home' })).toMatchObject({
       ok: false,
@@ -215,8 +233,8 @@ describe('path containment', () => {
 
   it('a listing hides links that leave the folder and keeps links that stay inside', async () => {
     const id = await grantVault()
-    fs.symlinkSync(hermesHome, path.join(vault, 'escape'))
-    fs.symlinkSync(path.join(vault, 'notes'), path.join(vault, 'alias'))
+    linkDirectory(hermesHome, path.join(vault, 'escape'))
+    linkDirectory(path.join(vault, 'notes'), path.join(vault, 'alias'))
 
     const listed = await files.run('plexus', { op: 'list', folder: id, path: '' })
 
@@ -281,7 +299,7 @@ describe('plugin data folder', () => {
       })
     }
 
-    fs.symlinkSync(
+    linkDirectory(
       path.join(userData, 'plugin-files', 'data', 'other'),
       path.join(userData, 'plugin-files', 'data', 'plexus', 'peek')
     )
