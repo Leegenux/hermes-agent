@@ -6,8 +6,6 @@ stamped (boot used to skip it as below the support floor) or first stamped by an
 never reaches that step, so the move happens at its first stamp instead, exactly once.
 """
 
-from pathlib import Path
-
 import hermes_yaml as yaml
 import pytest
 
@@ -17,8 +15,11 @@ _AB_ENV = ("AGENT_BROWSER_EXECUTABLE_PATH", "AGENT_BROWSER_PROFILE", "AGENT_BROW
            "AGENT_BROWSER_HEADED", "AGENT_BROWSER_ENGINE")
 _LEGACY = ("AGENT_BROWSER_ENGINE=lightpanda\nAGENT_BROWSER_PROFILE=/probe/chrome-profile\n"
            "AGENT_BROWSER_HEADED=true\n")
-_KEPT = {"engine": "lightpanda", "headed": True, "user_data_dir": str(Path('/probe/chrome-profile').absolute())}
 _LATEST = DEFAULT_CONFIG["_config_version"]
+
+
+def _kept(home):
+    return {"engine": "lightpanda", "headed": True, "user_data_dir": str(home / '/probe/chrome-profile')}
 
 
 @pytest.fixture(autouse=True)
@@ -68,7 +69,7 @@ _CONFIGS = {"missing": None, "unstamped": "{}\n", "v51": "_config_version: 51\n"
 def test_boot_keeps_the_legacy_browser_settings(tmp_path, monkeypatch, case):
     home = _home(tmp_path, monkeypatch, _CONFIGS[case])
     assert _boot()["ok"]
-    assert _runtime() == _KEPT
+    assert _runtime() == _kept(home)
     assert _stamp(home) == _LATEST
 
 
@@ -79,7 +80,7 @@ def test_a_save_before_any_migration_keeps_the_legacy_browser_settings(tmp_path,
     _first_save()
     assert _stamp(home) == _LATEST
     _boot()
-    assert _runtime() == _KEPT
+    assert _runtime() == _kept(home)
 
 
 def test_explicit_migration_recovers_a_home_without_config(tmp_path, monkeypatch):
@@ -87,7 +88,7 @@ def test_explicit_migration_recovers_a_home_without_config(tmp_path, monkeypatch
 
     home = _home(tmp_path, monkeypatch, None)
     migrate_config(interactive=False, quiet=True)
-    assert _runtime() == _KEPT
+    assert _runtime() == _kept(home)
     assert _stamp(home) == _LATEST
 
 
@@ -96,7 +97,7 @@ def test_the_retained_env_is_converted_once_never_over_later_edits(tmp_path, mon
     defaults (``engine: auto``, ``headed: false``) that the v52 step lets the env override."""
     from hermes_cli.config import load_config, migrate_config, save_config
 
-    _home(tmp_path, monkeypatch, None)
+    home = _home(tmp_path, monkeypatch, None)
     _boot()
     config = load_config()
     config["browser"].update(engine="auto", headed=False, user_data_dir="/mine")
@@ -104,7 +105,7 @@ def test_the_retained_env_is_converted_once_never_over_later_edits(tmp_path, mon
     _boot()
     migrate_config(interactive=False, quiet=True)
     _first_save()
-    assert _runtime() == {"engine": "auto", "headed": False, "user_data_dir": str(Path('/mine').absolute())}
+    assert _runtime() == {"engine": "auto", "headed": False, "user_data_dir": str(home / '/mine')}
 
 
 @pytest.mark.parametrize("case", ["missing", "unstamped"])
