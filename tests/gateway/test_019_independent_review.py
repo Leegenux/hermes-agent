@@ -1,14 +1,25 @@
 import asyncio
+from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 import pytest
 
 from gateway.session_authority import SessionAuthority, LiveSession
 from gateway.session_contract import SessionActor, SessionRef
 from gateway.session_report_controls import fence_reports, command_control_id
-from hermes_state import SessionDB
+from persistence.core.errors import AuthorityRefusal
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
 import hermes_state_runtime as rt
 import hermes_state_report_obligations as ro
+
+
+@contextmanager
+def report_store(home, *sessions):
+    with open_persistence(profile_scope(home=home)) as store:
+        for sid in sessions:
+            seed_session(store, sid, 'test')
+        yield store, raw_holder(store), store.runtime.begin_epoch(instance_id='owner')
 
 
 def make_report(db, epoch, sid='s'):
@@ -25,10 +36,9 @@ def make_report(db, epoch, sid='s'):
 
 @pytest.mark.asyncio
 async def test_observer_retry_after_schedule_failure_publishes_once(tmp_path, monkeypatch):
-    with SessionDB(db_path=tmp_path/'db') as db:
-        db.create_session('s',source='test'); epoch=rt.begin_runtime_epoch(db,instance_id='owner')
+    with report_store(tmp_path, 's') as (store, db, epoch):
         _, _report, queued=make_report(db,epoch)
-        authority=SessionAuthority(SimpleNamespace(_draining=False),profile_id='default',instance_id='owner',db=db,epoch=epoch)
+        authority=SessionAuthority(SimpleNamespace(_draining=False),profile_id='default',instance_id='owner',persistence=store,epoch=epoch)
         live=authority.sessions['s']=LiveSession(None,'route-s')
         published=[]; original=live.event_stream.publish
         def publish(*args,**kwargs):
@@ -51,10 +61,9 @@ async def test_observer_retry_after_schedule_failure_publishes_once(tmp_path, mo
 
 @pytest.mark.asyncio
 async def test_control_storage_failure_rolls_back_all(tmp_path, monkeypatch):
-    with SessionDB(db_path=tmp_path/'db') as db:
-        db.create_session('s',source='test'); epoch=rt.begin_runtime_epoch(db,instance_id='owner')
+    with report_store(tmp_path, 's') as (store, db, epoch):
         _, report, queued=make_report(db,epoch)
-        authority=SessionAuthority(SimpleNamespace(_draining=False),profile_id='default',instance_id='owner',db=db,epoch=epoch)
+        authority=SessionAuthority(SimpleNamespace(_draining=False),profile_id='default',instance_id='owner',persistence=store,epoch=epoch)
         authority.sessions['s']=LiveSession(None,'route-s')
         old=ro._save
         def fail(conn,key,value):
@@ -69,16 +78,14 @@ async def test_control_storage_failure_rolls_back_all(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_control_replay_reconstructed_authority_and_other_session(tmp_path, monkeypatch):
-    with SessionDB(db_path=tmp_path/'db') as db:
-        db.create_session('s',source='test'); db.create_session('other',source='test')
-        epoch=rt.begin_runtime_epoch(db,instance_id='owner')
+    with report_store(tmp_path, 's', 'other') as (store, db, epoch):
         _, _report, _queued=make_report(db,epoch)
         _, other, _=make_report(db,epoch,'other')
-        a=SessionAuthority(SimpleNamespace(_draining=False),profile_id='default',instance_id='owner',db=db,epoch=epoch)
+        a=SessionAuthority(SimpleNamespace(_draining=False),profile_id='default',instance_id='owner',persistence=store,epoch=epoch)
         a.sessions['s']=LiveSession(None,'route-s')
         monkeypatch.setattr(a,'_schedule',lambda ref: None)
         d=await fence_reports(a,'s','one')
-        b=SessionAuthority(SimpleNamespace(_draining=False),profile_id='default',instance_id='owner',db=db,epoch=epoch)
+        b=SessionAuthority(SimpleNamespace(_draining=False),profile_id='default',instance_id='owner',persistence=store,epoch=epoch)
         b.sessions['s']=LiveSession(None,'route-s')
         monkeypatch.setattr(b,'_schedule',lambda ref: None)
         replay=await fence_reports(b,'s','one')
@@ -88,23 +95,21 @@ async def test_control_replay_reconstructed_authority_and_other_session(tmp_path
 
 @pytest.mark.asyncio
 async def test_interrupt_unauthorized_and_stale_do_not_fence(tmp_path):
-    with SessionDB(db_path=tmp_path/'db') as db:
-        db.create_session('s',source='test'); epoch=rt.begin_runtime_epoch(db,instance_id='owner')
+    with report_store(tmp_path, 's') as (store, db, epoch):
         row,report,_=make_report(db,epoch)
-        a=SessionAuthority(SimpleNamespace(_draining=False),profile_id='default',instance_id='owner',db=db,epoch=epoch)
+        a=SessionAuthority(SimpleNamespace(_draining=False),profile_id='default',instance_id='owner',persistence=store,epoch=epoch)
         a.sessions['s']=LiveSession(None,'route-s')
         ref=SessionRef('default','s')
         actor=SessionActor('operator','default',frozenset(), 'test')
-        with pytest.raises(rt.RuntimeStoreError): await a.interrupt(actor,ref,row['generation'])
+        with pytest.raises(AuthorityRefusal,match='permission_denied'): await a.interrupt(actor,ref,row['generation'])
         actor=SessionActor('operator','default',frozenset({'session:control'}), 'test')
-        with pytest.raises(rt.RuntimeStoreError,match='stale_generation'): await a.interrupt(actor,ref,row['generation']+1)
+        with pytest.raises(AuthorityRefusal,match='stale_generation'): await a.interrupt(actor,ref,row['generation']+1)
         assert ro.get_report(db,report['report_id'])['state']=='queued'
         with db._read_ctx() as conn: assert ro.control_revision_on_conn(conn,profile_id='default',session_id='s')==0
 
 
 def test_claimed_continuation_is_not_misclassified_as_cancelled(tmp_path):
-    with SessionDB(db_path=tmp_path/'db') as db:
-        db.create_session('s',source='test'); epoch=rt.begin_runtime_epoch(db,instance_id='owner')
+    with report_store(tmp_path, 's') as (_, db, epoch):
         original,report,queued=make_report(db,epoch)
         rt.settle_session_input(db,epoch=epoch,admission_id=original['admission_id'],generation=original['generation'],outcome='completed')
         started=rt.claim_session_input(db,epoch=epoch,session_id='s')

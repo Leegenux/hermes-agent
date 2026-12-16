@@ -3,18 +3,14 @@ from types import SimpleNamespace
 import pytest
 from gateway.session_authority import SessionAuthority, LiveSession
 from gateway.session_report_controls import fence_reports
-from hermes_state import SessionDB
-import hermes_state_runtime as rt
-from tests.gateway.test_019_independent_review import make_report
+from tests.gateway.test_019_independent_review import make_report, report_store
 
 @pytest.mark.asyncio
 async def test_cleanup_failure_after_published_retry_pays_waiter_once(tmp_path, monkeypatch):
     import gateway.session_authority as mod
-    with SessionDB(db_path=tmp_path/'db') as db:
-        db.create_session('s', source='test')
-        epoch=rt.begin_runtime_epoch(db, instance_id='owner')
+    with report_store(tmp_path, 's') as (store, db, epoch):
         _,_report,queued=make_report(db,epoch)
-        a=SessionAuthority(SimpleNamespace(_draining=False),profile_id='default',instance_id='owner',db=db,epoch=epoch)
+        a=SessionAuthority(SimpleNamespace(_draining=False),profile_id='default',instance_id='owner',persistence=store,epoch=epoch)
         live=a.sessions['s']=LiveSession(None,'route-s')
         events=[]; original_publish=live.event_stream.publish
         def publish(*args,**kwargs):
