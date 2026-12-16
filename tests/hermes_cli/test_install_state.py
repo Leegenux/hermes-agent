@@ -1,6 +1,7 @@
 """Behaviour of the machine-level install probe (``hermes_cli.install_state``)."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -99,7 +100,10 @@ def test_a_root_in_a_protected_folder_is_existing_without_being_opened(machine, 
     assert install_state.probe().findings[0].evidence is Evidence.UNREADABLE
 
 
-@pytest.mark.parametrize("name", ["config.yaml", ".env", "auth.json", "state.db", "profiles"])
+@pytest.mark.parametrize("name", [
+    *(pytest.param(name, marks=pytest.mark.require_symlinks) for name in ("config.yaml", ".env", "auth.json", "state.db")),
+    "profiles",
+])
 def test_a_file_linked_into_a_protected_folder_is_existing_without_being_opened(machine, tmp_path, monkeypatch, name):
     """A root outside the protected folders whose file links into one: following the link would raise
     the macOS permission prompt, so the target counts as unreadable."""
@@ -113,7 +117,11 @@ def test_a_file_linked_into_a_protected_folder_is_existing_without_being_opened(
         _state_db(target.parent)
     else:
         target.write_text("{}\n", encoding="utf-8")
-    (other / name).symlink_to(target)
+    if os.name == "nt" and name == "profiles":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(other / name))
+    else:
+        (other / name).symlink_to(target, target_is_directory=name == "profiles")
     monkeypatch.setattr(install_state, "machine_places",
                         lambda: Places(markers=places.markers, sources=places.sources, protected=(protected,)))
 
@@ -150,12 +158,16 @@ def test_claiming_marks_the_machine_and_the_next_probe_sees_it(machine):
 
 
 def test_gateway_service_definitions_name_their_homes(tmp_path, monkeypatch):
+    from hermes_cli import gateway_windows
+
+    monkeypatch.setattr(gateway_windows, "registered_task_launchers", list)
     home = tmp_path / "gw-home"
     unit = tmp_path / "hermes-gateway.service"
     unit.write_text(f'[Service]\nEnvironment="HERMES_HOME={home}"\n', encoding="utf-8")
     vbs = tmp_path / "Hermes_Gateway.vbs"
     vbs.write_text(f'env.Item("HERMES_HOME") = "{home}-win"\r\n', encoding="utf-8")
     from hermes_platform.resolver import known_dirs
+    monkeypatch.setattr(known_dirs, "system_gateway_service_definition_globs", lambda: ())
     monkeypatch.setattr(known_dirs, "gateway_service_definition_globs", lambda: (str(tmp_path / "*Gateway*"),
                                                                                 str(tmp_path / "*gateway*")))
 
