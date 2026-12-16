@@ -231,6 +231,12 @@ class SubagentLedgerVerbs:
         return self._subagent_read(lambda conn: _rows(
             conn, f"SELECT {_COLUMNS} FROM resumable_subagents WHERE state IN ('running','claimed')"), ())
 
+    def list_subagent_tree(self, *, root_session_id: str, limit: int) -> tuple[SubagentRecord, ...]:
+        return self._subagent_read(lambda conn: _rows(
+            conn, f"SELECT {_COLUMNS} FROM resumable_subagents "
+            "WHERE json_extract(record_json, '$.root_session_id')=? AND state != 'expired' "
+            "ORDER BY updated_at DESC LIMIT ?", (root_session_id, max(0, limit))), ())
+
     def list_continuable_subagents(self, *, unit_id: str) -> tuple[str, ...]:
         return self._subagent_read(lambda conn: tuple(sid for (sid,) in conn.execute(
             "SELECT subagent_id FROM resumable_subagents WHERE state='resumable' AND COALESCE("
