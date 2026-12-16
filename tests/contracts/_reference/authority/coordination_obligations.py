@@ -15,6 +15,7 @@ from persistence.authority.coordination import (
     OBLIGATION_MAX_ROWS,
     OBLIGATION_RECONNECTED_MARKER,
     OBLIGATION_RETENTION_SECONDS,
+    OBLIGATION_RUNTIME_RETRY_SECONDS,
     OBLIGATION_STALE_AFTER_SECONDS,
     ClaimedObligation,
     FailedObligationRow,
@@ -159,7 +160,9 @@ class ObligationLedger:
             if _exhausted(row, now):
                 row.update(state="abandoned", updated_at=now)
                 continue
-            if now < item.not_before:
+            if now < item.not_before or (
+                not is_flood_error(row["last_error"]) and now - row["created_at"] > OBLIGATION_RUNTIME_RETRY_SECONDS
+            ):
                 continue
             last_error = row["last_error"]
             claimed.append(_claimed_row(row, row["adapter_profile"], needs_marker=True, runtime=True, flood=is_flood_error(last_error), last_error=last_error))
