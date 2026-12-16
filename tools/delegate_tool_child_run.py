@@ -436,7 +436,7 @@ def _register_child(
     if owner_session_id and (owner_transport is None or owner_session_record is None):
         owner_transport, owner_session_record = _capture_gateway_steer_authority(owner_session_id)
     _raw_depth = getattr(child, "_delegate_depth", 1)
-    _register_subagent({
+    record = {
         "subagent_id": _subagent_id,
         "parent_id": _str_or_none(getattr(child, "_parent_subagent_id", None)),
         "depth": max(0, _raw_depth - 1) if isinstance(_raw_depth, int) else 0,
@@ -450,12 +450,27 @@ def _register_child(
         "owner_agent_session_id": (
             str(getattr(child, "_parent_session_id", "") or "") or str(getattr(parent_agent, "session_id", "") or "") or None
         ),
+        "root_session_id": getattr(child, "_delegate_root_session_id", None),
+        "profile_key": getattr(child, "_delegate_profile_key", None),
+        "accepting_messages": True,
         # Immutable live gateway/TUI session that commissioned this child.
         # Empty outside those hosts; RPC authority fails closed.
         "owner_session_id": owner_session_id,
         "owner_transport": owner_transport,
         "owner_session_record": owner_session_record,
-    })
+    }
+    # A cold same-tree continuation registers under the tree lock stop takes: if the stop won,
+    # this raises no live member and the caller refuses to start the run (fail closed).
+    from tools.delegate_tool_messages import register_continuation_or_refuse
+    if not register_continuation_or_refuse(child, parent_agent, lambda: _register_subagent(record)):
+        return None
+    # Durable tree ownership. Best effort: a failed write degrades messaging to
+    # fail-closed at send time rather than failing the delegation itself.
+    try:
+        from tools.delegate_tool_collab import ensure_tree_for_child
+        ensure_tree_for_child(child, parent_agent)
+    except Exception:
+        logger.debug("collaboration tree registration failed for %s", _subagent_id, exc_info=True)
     return _subagent_id
 
 def _create_isolated_worktree(parent_agent: Any, parent_task_id: Any, subagent_id: Optional[str]):
@@ -999,24 +1014,49 @@ class _ChildRun:
         # Resolved after seed_workspace so a multimodal goal's text part carries the worktree note too.
         _images = list(getattr(child, "_delegate_images", None) or [])
         # action='continue': the child's saved transcript, so ``self.goal`` (the follow-up) is its next turn,
-        # sent bare. Building the brief still registers its context prefix: the saved first turn starts with
-        # it, so the rebuilt child keeps the cache breakpoint its first run wrote.
+        # sent bare; the transcript already holds the first turn's brief/context.
         _history = getattr(child, "_delegate_continue_history", None)
         resume = {"conversation_history": _history} if isinstance(_history, list) else {}
-        from tools.delegate_tool_progress import child_task_message
-        _brief = child_task_message(self.goal, getattr(child, "_delegate_context", None))
-        task_text = self.goal if resume else _brief
-        user_message: Any = _build_child_goal_message(task_text, _images, child) if _images else task_text
+        user_message: Any = _build_child_goal_message(self.goal, _images, child) if _images else self.goal
 
         def _run_with_thread_capture():
             worker_thread_holder["t"] = threading.current_thread()
             from agent.delegation_context import delegated_child_context
             from tools.delegate_tool_routes import child_profile_scope
-            # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
-            with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
-                return child.run_conversation(
-                    user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
-                )
+            # A cold continuation carrying a same-tree message becomes delivered
+            # only after its user row is actually stored, never at call entry.
+            _msg_meta = getattr(child, "_delegate_message_meta", None)
+            _initial_sid = getattr(child, "session_id", None)
+            _result = None
+            try:
+                # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
+                with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
+                    _result = child.run_conversation(
+                        user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
+                    )
+                    return _result
+            finally:
+                if isinstance(_msg_meta, dict) and _msg_meta.get("message_id"):
+                    try:
+                        from tools.delegate_tool_messages import (
+                            finish_message_run, mark_message_delivered_if_recorded, run_outcome,
+                        )
+                        from tools.delegate_tool_collab import db_path_for
+                        db_path = db_path_for(child, fallback=False)
+                        delivered = mark_message_delivered_if_recorded(
+                            str(_msg_meta["message_id"]), getattr(child, "_session_db", None),
+                            [getattr(child, "session_id", None), _initial_sid], db_path=db_path,
+                        )
+                        # A raised run has no envelope: it is a failure, never an inferred
+                        # completion. A returned envelope carries the real interrupted bit
+                        # (the finalizer already cleared the agent flag).
+                        outcome = (run_outcome(_result, child) if isinstance(_result, dict)
+                                   else "interrupted" if getattr(child, "_interrupt_requested", False)
+                                   else "failed")
+                        finish_message_run(str(db_path) if db_path else None,
+                                           str(_msg_meta["message_id"]), delivered, outcome)
+                    except Exception:
+                        logger.debug("cold message delivery verification failed", exc_info=True)
 
         future = executor.submit(contextvars.copy_context().run, _run_with_thread_capture)
         # One wait covers both ways out: the worker finishing, or the heartbeat's stale verdict.

@@ -116,7 +116,8 @@ def track_mutation(authority, operation):
     return task
 
 
-async def tracked_write(authority, write, then=None, *, ordered=False, after=None):
+async def tracked_write(authority, write, then=None, *, ordered=False, after=None,
+                        settled: asyncio.Future[None] | None = None, _startup_owner=None):
     """Run a synchronous ledger write (``write()``) in a worker thread, off the owner loop.
 
     A held SQLite writer (``_WRITE_PATIENCE_S``) must not freeze every session, timer, socket,
@@ -130,7 +131,10 @@ async def tracked_write(authority, write, then=None, *, ordered=False, after=Non
     write returns, as it did when admission was synchronous: the caller registers its delivery
     waiter before any drain it scheduled can claim, settle or pause that admission. A caller
     cancelled while the commit is in flight hands ``after`` to the commit's completion instead,
-    so a committed row is never stranded without a drain."""
+    so a committed row is never stranded without a drain.
+
+    ``settled`` is an internal, loop-local notification for this task's completion, not a
+    commit receipt. Caller cancellation does not settle it; errors remain on the original task."""
     order = getattr(authority, '_ordered_writes', None)
     if ordered and order is None:
         order = authority._ordered_writes = asyncio.Lock()
@@ -146,6 +150,13 @@ async def tracked_write(authority, write, then=None, *, ordered=False, after=Non
         followed = then(result)
         return await followed if asyncio.iscoroutine(followed) else followed
     task = track_mutation(authority, run())
+    if _startup_owner is not None:
+        _startup_owner.bind_write()
+    if settled is not None:
+        def notify_settled(_done):
+            if not settled.done():
+                settled.set_result(None)
+        task.add_done_callback(notify_settled)
     if after is None:
         return await asyncio.shield(task)
     try:
