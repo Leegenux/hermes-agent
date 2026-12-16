@@ -18,12 +18,33 @@ def _isolated_host(tmp_path, monkeypatch):
     monkeypatch.setattr(install, "_sudo_nopasswd", lambda: False)
     monkeypatch.setattr(runtime, "is_supported_host", lambda: True)
     monkeypatch.setattr(runtime, "install_command", lambda: "sudo apt-get install -y tigervnc-standalone-server")
+    if os.name == "nt":
+        # Emulate the Linux lock boundary with a native exclusive handle. The
+        # cross-process flock and process-group tests still need POSIX.
+        import errno
+        import msvcrt
+
+        def exclusive_file(path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock = path.open("a+b")
+            try:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                lock.close()
+                if exc.errno == errno.EACCES:
+                    return None
+                raise
+            return lock
+
+        monkeypatch.setattr(install, "_try_flock", exclusive_file)
     yield
     for key in list(install._slot_files):
         install.release(key)
 
 
 def test_empty_password_cancels_without_spawning(monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/sudo" if name == "sudo" else None)
     monkeypatch.setattr(install.subprocess, "Popen", lambda *a, **k: pytest.fail("package manager spawned"))
     lines: list[str] = []
     code = install.install_packages(ask_password=lambda: "", on_line=lines.append)
@@ -103,6 +124,7 @@ def test_timeout_kills_the_package_managers_whole_process_group(monkeypatch):
         pytest.fail("grandchild survived the install timeout")
 
 
+@pytest.mark.platforms("posix")  # real pipe selector and killpg
 def test_passwordless_sudo_runs_the_install_without_asking_for_a_password(monkeypatch):
     """A host with NOPASSWD sudo must not pop the masked password card — the card blocks the install
     for up to five minutes on an answer nobody needs to give — and the package command still runs
@@ -174,6 +196,7 @@ def test_timeout_returns_and_frees_the_slot_even_when_a_descendant_survives(monk
     install.release(install.claim())  # slot is free again
 
 
+@pytest.mark.platforms("posix")  # launches true with a POSIX pipe selector
 def test_root_installs_without_sudo_and_without_asking(monkeypatch):
     """The official Docker image runs Hermes as uid 0 with no sudo binary: the package manager must be
     run directly, and the password card must never be raised for a user who already is root."""
@@ -200,7 +223,7 @@ def test_root_installs_without_sudo_and_without_asking(monkeypatch):
 def test_no_sudo_binary_returns_the_host_command_instead_of_a_password_card(monkeypatch):
     """Unprivileged with no sudo on the host (minimal containers): a password card would be a dead end,
     the user needs the exact command to run on the host instead."""
-    monkeypatch.setattr(install.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(install.os, "geteuid", lambda: 1000, raising=False)
     monkeypatch.setattr("shutil.which", lambda name, *a, **k: None)
     monkeypatch.setattr(install.subprocess, "Popen", lambda *a, **k: pytest.fail("package manager spawned"))
     lines: list[str] = []
@@ -210,6 +233,7 @@ def test_no_sudo_binary_returns_the_host_command_instead_of_a_password_card(monk
     assert any("apt-get install" in line for line in lines), lines
 
 
+@pytest.mark.platforms("posix")  # real process group and signals
 def test_timeout_finishes_the_group_when_only_the_leader_dies_on_term(monkeypatch):
     """TERM ends the leader shell at once, but a descendant in the same group that ignores TERM used to be
     left alive holding the dpkg lock: the kill helper returned as soon as the leader was reaped. Cleanup is
@@ -245,6 +269,7 @@ def _alive(pid: int) -> bool:
     return psutil.pid_exists(pid)
 
 
+@pytest.mark.platforms("posix")  # probes the production fcntl lock in a second process
 def test_install_slot_is_held_across_processes(tmp_path):
     """The gateway (Install card) and the CLI (`screen install`) are separate processes on one host: the
     single-flight must be a file lock in the profile's state dir, not only the in-process set."""

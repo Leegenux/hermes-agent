@@ -7,6 +7,7 @@ home then held rows naming the old path, and ``owned_receipt`` refused each one 
 chats resumed.
 """
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -38,7 +39,7 @@ def authority_for(tmp_path, monkeypatch):
 def _create(authority, request_id):
     from gateway.session_local import create_local_session
     actor = SessionActor('owner', authority.profile_id, _CAPS, 'socket')
-    params = {'request_id': request_id, 'source': 'gui', 'cwd': '/', 'model': 'frozen', 'toolsets': []}
+    params = {'request_id': request_id, 'source': 'gui', 'cwd': Path.cwd().anchor, 'model': 'frozen', 'toolsets': []}
     return create_local_session(authority, actor, params)
 
 

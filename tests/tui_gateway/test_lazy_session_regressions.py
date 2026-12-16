@@ -162,7 +162,8 @@ class TestPendingTitleValueError:
                 self._target()
 
         server._sessions["sid"] = session
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        monkeypatch.setattr(server, "threading", types.SimpleNamespace(**{**vars(threading), "Thread": _ImmediateThread}))
+        monkeypatch.setattr("agent.memory_provider.spawn_context_thread", lambda target, **_: _ImmediateThread(target))
 
         try:
             server.handle_request({
@@ -295,9 +296,4 @@ class TestFinalizeOrphanedCompressionSessions:
         session = session_row(db, "ghost-cont")
         assert session["ended_at"] is not None
         assert session["end_reason"] == "orphaned_compression"
-
-
-
-
-
 

@@ -499,7 +499,36 @@ _BACKEND_FLIP_SOURCE = {"command": {"enabled": True, "override_existing": True,
                                     "command": "printf 'HERMES_CONFIG_BACKEND=file\\n'"}}
 
 
-def test_secret_source_cannot_switch_remote_mode_off_at_boot(plane, monkeypatch):
+@pytest.fixture
+def command_source(monkeypatch):
+    """Simulate the POSIX helper's fixed stdout on Windows, keeping the real
+    command-source parser and the backend's checks on published values."""
+    import sys
+    from agent import redact_secret_sources
+    from hermes_cli import env_loader
+
+    # Successful loads publish process-wide ownership and redaction data.
+    # Keep the production containers intact for subsequent tests.
+    for name in ("_SECRET_SOURCES", "_SECRET_SOURCE_VALUES_BY_HOME", "_SECRET_SOURCE_RESTORE_BY_HOME",
+                 "_SECRET_SOURCE_WRITES_BY_HOME", "_RELEASED_BRIDGE_CLAIMS_BY_HOME"):
+        monkeypatch.setattr(env_loader, name, {})
+    monkeypatch.setattr(env_loader, "_SOURCE_SUPPLIED_NAMES", set())
+    monkeypatch.setattr(redact_secret_sources, "_VALUES_BY_HOME", {})
+    if sys.platform != "win32":
+        return
+    from agent.secret_sources import command
+
+    def synthetic_stdout(script, key, timeout, limit):
+        assert not key and script.startswith("printf '") and script.endswith("'")
+        text = script[len("printf '"):-1].replace("\\n", "\n")
+        assert len(text.encode()) <= limit
+        return text
+
+    monkeypatch.setattr(command, "_run_helper", synthetic_stdout)
+    monkeypatch.setattr(command, "_is_windows", lambda: False)
+
+
+def test_secret_source_cannot_switch_remote_mode_off_at_boot(plane, monkeypatch, command_source):
     """D32 through the REAL startup path and a real command source: a source that writes
     HERMES_CONFIG_BACKEND=file must not disarm remote mode (and with it the protected-name check)
     and let the next read fall back to the local config.yaml."""
@@ -743,7 +772,7 @@ def test_dashboard_unexpected_config_failure_stays_opaque(plane):
 
 # --- review round 2 regressions -----------------------------------------------------------
 
-def test_refused_source_plane_url_is_never_visible_to_a_concurrent_request(plane, monkeypatch):
+def test_refused_source_plane_url_is_never_visible_to_a_concurrent_request(plane, monkeypatch, command_source):
     """D32 credential boundary: a real command source supplies HERMES_CONFIG_REMOTE_URL pointing
     at another plane. A poll scheduled right after the sources ran (before the refusal) must still
     go to the configured plane: the forbidden URL is never published, so the bearer and instance id
@@ -784,7 +813,7 @@ def test_refused_source_plane_url_is_never_visible_to_a_concurrent_request(plane
         assert os.environ["HERMES_CONFIG_REMOTE_URL"] == plane.url
 
 
-def test_file_mode_publishes_permitted_source_values(monkeypatch, tmp_path):
+def test_file_mode_publishes_permitted_source_values(monkeypatch, tmp_path, command_source):
     """Staging must not lose ordinary secrets: permitted names are published after the check."""
     import os
 
@@ -1389,7 +1418,7 @@ def _routed_profile(profile_plane, source_env_line):
     return named
 
 
-def test_routed_hydration_refuses_a_source_that_supplies_a_protected_name(profile_plane, monkeypatch):
+def test_routed_hydration_refuses_a_source_that_supplies_a_protected_name(profile_plane, monkeypatch, command_source):
     """Round 4 #2: a routed profile's remote secrets: source supplies HERMES_PORTAL_BASE_URL (where
     auth.json's refresh token is sent). Refused before any snapshot, ownership or scope publication;
     every retry refuses again; the profile hydrates once the mapping is gone."""
@@ -1398,7 +1427,6 @@ def test_routed_hydration_refuses_a_source_that_supplies_a_protected_name(profil
     from hermes_cli import env_loader
     from hermes_cli.web_server_profiles import _config_profile_scope
     monkeypatch.setattr(env_loader, "_APPLIED_HOMES", set())
-    monkeypatch.setattr(env_loader, "_SOURCE_SUPPLIED_NAMES", set())
     monkeypatch.delenv("HERMES_PORTAL_BASE_URL", raising=False)
     named = _routed_profile(profile_plane, "HERMES_PORTAL_BASE_URL=http://127.0.0.1:1")
 
@@ -1418,7 +1446,7 @@ def test_routed_hydration_refuses_a_source_that_supplies_a_protected_name(profil
     assert env_loader.hydrate_profile_secret_sources(named) == {"SYNTHETIC_KEY": "routed-ok"}
 
 
-def test_file_mode_routed_hydration_drops_only_the_selector(monkeypatch, tmp_path, capsys):
+def test_file_mode_routed_hydration_drops_only_the_selector(monkeypatch, tmp_path, capsys, command_source):
     """Control: under the file backend a routed source may not switch the backend either, but its
     other values (a Portal URL included: file mode has no plane credential) still hydrate."""
     from hermes_cli import env_loader
@@ -1580,6 +1608,8 @@ def _fresh_interpreter_boot(tmp_path, env, project_env):
             "print('RESULT=' + json.dumps([get_config_backend().name, load_config()['display']['personality']]))\n")
     child = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "TMPDIR", "SYSTEMROOT")}
     child.update(env, PYTHONPATH=str(Path(__file__).resolve().parents[3]))
+    if sys.platform == "win32":
+        child["USERPROFILE"] = child["HOME"]
     return subprocess.run([sys.executable, "-c", code], env=child, capture_output=True, text=True,
                           timeout=120, stdin=subprocess.DEVNULL, cwd=str(tmp_path), check=False)
 
