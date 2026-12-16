@@ -877,18 +877,9 @@ class GatewayBusySessionMixin:
         return turn
 
     async def _interrupt_running_agent_for_busy_event(self, event: MessageEvent, adapter, running_agent, session_key=None) -> None:
-        """Interrupt mode: abort in-flight tool calls; the agent loop exits at its next check point."""
-        from gateway.run import _build_media_placeholder
+        """Interrupt immediately. The queued follow-up owns transcription and echo."""
         try:
-            _interrupt_text = event.text
-            _media_urls = getattr(event, "media_urls", None) or []
-            if self._pending_event_audio_paths(event):
-                _interrupt_text, _ = await self._transcribe_and_echo_pending_voice(
-                    event, adapter, event.source, event.text or "", log_context="Voice-busy-interrupt",
-                )
-            elif not _interrupt_text and _media_urls:
-                _interrupt_text = _build_media_placeholder(event)
-            running_agent.interrupt(_interrupt_text)
+            running_agent.interrupt(self._busy_interrupt_text(event))
             from gateway.pending_trace import trace
             trace('busy_soft_interrupt', session_key, event, agent=running_agent, producer='runner_soft_interrupt', runner=self)
         except Exception:
