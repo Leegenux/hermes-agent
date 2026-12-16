@@ -27,6 +27,15 @@ try:
 except ImportError:
     _HAS_LARK_OAPI = False
 
+
+@pytest.fixture(autouse=True)
+def _isolated_feishu_default_home(tmp_path, monkeypatch):
+    # clear=True removes USERPROFILE and LOCALAPPDATA as well as Feishu settings.
+    # Keep the adapter's fallback state isolated even inside those patches.
+    if os.name == "nt":
+        monkeypatch.setattr("hermes_constants._get_platform_default_hermes_home", lambda: tmp_path / "hermes")
+
+
 class _FakeRequestContent:
     def __init__(self, body: bytes):
         self.body = body
