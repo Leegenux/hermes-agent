@@ -14,7 +14,8 @@ from typing import Any, Callable, Optional, TypeVar
 
 from persistence.authority.coordination import (
     OBLIGATION_FLOOD_MARKER, OBLIGATION_MAX_ATTEMPTS, OBLIGATION_MAX_ROWS, OBLIGATION_RECONNECTED_MARKER,
-    OBLIGATION_RETENTION_SECONDS, OBLIGATION_STALE_AFTER_SECONDS, ClaimedObligation, FailedObligationRow, OwnerStamp,
+    OBLIGATION_RETENTION_SECONDS, OBLIGATION_RUNTIME_RETRY_SECONDS, OBLIGATION_STALE_AFTER_SECONDS,
+    ClaimedObligation, FailedObligationRow, OwnerStamp,
     RecordedOwner, RetryCandidate, RetryDue, flood_not_before, is_flood_error,
 )
 from sqlite_support import add_column_if_missing
@@ -109,7 +110,7 @@ class DeliveryObligationVerbs:
     # Records a pending obligation owned by ``owner``, replacing a row with the same id, then prunes.
     def record_delivery_obligation(self, *, obligation_id: str, session_key: str, platform: str, chat_id: str,
                                    thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None,
-                                   owner: OwnerStamp) -> None:
+                                   owner: OwnerStamp, bind=None) -> None:
         now, (pid, started) = time.time(), (owner.pid, owner.started_at)
         def _do(conn):
             conn.execute(
@@ -120,6 +121,8 @@ class DeliveryObligationVerbs:
                    VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)""",
                 (obligation_id, session_key, platform, str(chat_id), str(thread_id) if thread_id else None,
                  content, now, now, pid, started, str(adapter_profile).strip() if adapter_profile else "default"))
+            if bind is not None:
+                bind(conn)
             _prune_unlocked(conn, now)
         with translated():
             self._obligation_write(_do)
@@ -153,6 +156,9 @@ class DeliveryObligationVerbs:
                    SET state=?, updated_at=?, last_error=?
                    WHERE obligation_id=?""",
                 (state, time.time(), error[:500] if error else None, obligation_id))
+            if state == "delivered":
+                from gateway.completion_report_delivery import confirm_reports_for_delivery_on_conn
+                confirm_reports_for_delivery_on_conn(conn, obligation_id)
         with translated():
             self._obligation_write(_do)
 
@@ -161,6 +167,22 @@ class DeliveryObligationVerbs:
 
     def mark_obligation_delivered(self, *, obligation_id: str) -> None:
         self._update_state(obligation_id, "delivered")
+
+    def obligation_dispatch_allowed(self, *, obligation_id: str) -> bool:
+        from gateway.completion_report_delivery import report_dispatch_allowed_on_conn
+
+        def check(conn):
+            if report_dispatch_allowed_on_conn(conn, obligation_id):
+                return True
+            conn.execute(
+                "UPDATE delivery_obligations SET state='abandoned', updated_at=?, last_error=? "
+                "WHERE obligation_id=? AND state IN ('pending', 'attempting', 'failed')",
+                (time.time(), 'report stopped or no longer dispatchable', obligation_id),
+            )
+            return False
+
+        with translated():
+            return self._obligation_write(check)
 
     def mark_obligation_failed(self, *, obligation_id: str, error: str = '') -> None:
         self._update_state(obligation_id, "failed", error=error)
@@ -290,7 +312,9 @@ class DeliveryObligationVerbs:
                            WHERE obligation_id=? AND state='failed'
                              AND owner_pid IS ? AND owner_started_at IS ?""", owner_guard)
                     continue
-                if now < item.not_before:
+                if now < item.not_before or (
+                    not is_flood_error(last_error) and now - created_at > OBLIGATION_RUNTIME_RETRY_SECONDS
+                ):
                     continue  # the platform's wait or the backoff has not passed
                 # The claim clears the stale error: this is a fresh attempt.
                 cursor = conn.execute(

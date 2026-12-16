@@ -22,15 +22,20 @@ from typing import Any, Dict, List, Optional
 
 from gateway.dead_targets import classify_dead_error
 from hermes_constants import get_process_hermes_home
-from persistence.authority.coordination import ClaimedObligation, OwnerStamp, RetryDue
+from persistence.authority.coordination import (
+    OBLIGATION_MAX_ATTEMPTS as MAX_ATTEMPTS,
+    OBLIGATION_RUNTIME_RETRY_SECONDS,
+    OBLIGATION_STALE_AFTER_SECONDS as STALE_AFTER_SECONDS,
+    ClaimedObligation,
+    OwnerStamp,
+    RetryDue,
+)
 
 logger = logging.getLogger(__name__)
 _DB_LOCK = threading.Lock()
 
 # Redelivery policy knobs (deliberately not config — the ledger is gated by
 # ``gateway.delivery_ledger`` and these only matter in the rare recovery path).
-MAX_ATTEMPTS = 3
-STALE_AFTER_SECONDS = 24 * 60 * 60
 
 # Visible prefixes for redeliveries that might duplicate an already-received message (crash mid-send /
 # post-rejection retry) — honest at-least-once. Runtime recovery uses a distinct marker: no restart
@@ -52,9 +57,8 @@ FLOOD_MARKER = ("♻️ Recovered reply — the messaging platform's rate limit 
 # with the attempts already spent, so a platform-side outage is not hammered by the redelivery timer.
 # A whole-chat death (blocked bot, deleted group, deactivated user) is never retried: the target is gone.
 _RUNTIME_RETRYABLE_ERRORS = frozenset({"send_path_degraded"})
-# One tier per in-process retry; the last budgeted attempt is left to the boot sweep (retry_not_before).
+# After the first tier, back off at two-minute intervals until the runtime budget runs out.
 _RETRY_BACKOFF_SECONDS = (30.0, 120.0)
-assert len(_RETRY_BACKOFF_SECONDS) == MAX_ATTEMPTS - 1
 
 # A final send the platform refused with flood control is the other transient case: a 429 means the
 # refused request was never accepted, and the platform said how long to wait. Adapters fail such sends
@@ -162,7 +166,7 @@ def retry_not_before(updated_at: Any, last_error: Any, attempts: Any) -> Optiona
     spent = int(attempts or 0)
     if spent >= MAX_ATTEMPTS - 1:
         return None
-    return _failed_stamp(updated_at) + _RETRY_BACKOFF_SECONDS[spent]
+    return _failed_stamp(updated_at) + _RETRY_BACKOFF_SECONDS[min(spent, len(_RETRY_BACKOFF_SECONDS) - 1)]
 
 
 def _scope():
@@ -234,15 +238,17 @@ def compute_obligation_id(session_key: str, message_ref: str, content: str) -> s
 
 
 def record_obligation(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
-                      thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None) -> None:
+                      thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None,
+                      _bind_on_conn=None) -> None:
     """Record a final response as owed to the platform (state='pending'); the store prunes old rows
     in the same write."""
     pid, started = _owner_stamp()
     with _DB_LOCK, _store() as store:
+        bind_options = {} if _bind_on_conn is None else {'bind': _bind_on_conn}
         store.coordination.record_delivery_obligation(
             obligation_id=obligation_id, session_key=session_key, platform=platform, chat_id=chat_id,
             thread_id=thread_id, content=content, adapter_profile=adapter_profile,
-            owner=OwnerStamp(pid=pid, started_at=started))
+            owner=OwnerStamp(pid=pid, started_at=started), **bind_options)
 
 
 def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
@@ -261,6 +267,11 @@ def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: s
 def mark_attempting(obligation_id: str) -> None:
     with _DB_LOCK, _store() as store:
         store.coordination.mark_obligation_attempting(obligation_id=obligation_id)
+
+
+def obligation_dispatch_allowed(obligation_id: str) -> bool:
+    with _DB_LOCK, _store() as store:
+        return store.coordination.obligation_dispatch_allowed(obligation_id=obligation_id)
 
 
 def mark_delivered(obligation_id: str) -> None:
@@ -381,7 +392,8 @@ def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:
         if is_reconnect_only(row.last_error):
             continue
         due = retry_not_before(row.updated_at, row.last_error, row.attempts)
-        if due is None or row.attempts >= MAX_ATTEMPTS or (now - row.created_at) > STALE_AFTER_SECONDS:
+        window = STALE_AFTER_SECONDS if is_flood_error(row.last_error) else OBLIGATION_RUNTIME_RETRY_SECONDS
+        if due is None or row.attempts >= MAX_ATTEMPTS or (now - row.created_at) > window:
             continue
         key = (row.platform, row.adapter_profile or "default")
         if key not in earliest or due < earliest[key]:
