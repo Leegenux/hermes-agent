@@ -170,13 +170,17 @@ async def test_stopping_a_profile_mid_recovery_leaves_no_reply_stranded(tmp_path
         return SimpleNamespace(success=True, error=None)
 
     runner = object.__new__(GatewayRunner)
+    runner._running = True
+    runner._draining = False
     runner.adapters = {}
-    runner._profile_adapters = {"work": {Platform.TELEGRAM: SimpleNamespace(send=_send)}}
+    runner._routed_profile_home = lambda profile: tmp_path
     runner.session_store = None
     runner._async_session_store = MagicMock(_store=None, clear_resume_pending=_clear)
     runner._arm_flood_timers_for_waiting_rows = AsyncMock()
 
     adapter, generation = _degraded_adapter(runner)
+    adapter.send = _send
+    runner._profile_adapters = {"work": {Platform.TELEGRAM: adapter}}
     assert adapter._record_polling_progress(generation)
     await asyncio.wait_for(stop_point.wait(), timeout=5)
     stop = asyncio.ensure_future(adapter.cancel_background_tasks())  # what stopping the profile does
