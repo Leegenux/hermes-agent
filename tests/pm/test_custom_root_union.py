@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import hermes_yaml as yaml
@@ -37,10 +38,13 @@ def test_home_layout_joins_sibling_union(tmp_path, monkeypatch, layout):
     import hermes_constants
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    root = tmp_path / (".hermes" if layout == "default" else "data-root")
+    default_dir = "hermes" if os.name == "nt" else ".hermes"
+    root = tmp_path / (default_dir if layout == "default" else "data-root")
     active = root / "profiles/active" if layout == "profile" else root
     if layout == "default":
         monkeypatch.delenv("HERMES_HOME", raising=False)
+        if os.name == "nt":
+            monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     else:
         monkeypatch.setenv("HERMES_HOME", str(active))
     active.mkdir(parents=True, exist_ok=True)
