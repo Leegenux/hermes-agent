@@ -98,11 +98,9 @@ def test_unprovable_missing_checkout_is_reclaimed_once_unused_past_retention(tmp
     lease_dir.mkdir()
     fd = os.open(lease_dir / "reader", os.O_CREAT | os.O_RDWR, 0o600)
     assert lock_fd(fd, wait=False)
-    month_ago = time.time() - 30 * 86400
-    for state in (idle, leased, present):
-        for path in sorted(state.rglob("*"), reverse=True) + [state]:
-            os.utime(path, (month_ago, month_ago), follow_symlinks=False)
     try:
+        for state in (idle, leased, present):
+            _age(state, 30)
         assert collect_orphan_install_states(installs) == [idle]
     finally:
         os.close(fd)
@@ -119,9 +117,7 @@ def test_retention_days_from_config_yaml_decides_reclaim(tmp_path, days, reclaim
             f"worktrees:\n  install_state_retention_days: {days}\n", encoding="utf-8")
     installs = tmp_path / "home" / "installs"
     state = _state(installs, "aaaa", tmp_path / "review" / "gone")
-    two_days_ago = time.time() - 2 * 86400
-    for path in sorted(state.rglob("*"), reverse=True) + [state]:
-        os.utime(path, (two_days_ago, two_days_ago), follow_symlinks=False)
+    _age(state, 2)
     assert (collect_orphan_install_states(installs) == [state]) is reclaimed
     assert state.exists() is not reclaimed
 
@@ -129,7 +125,9 @@ def test_retention_days_from_config_yaml_decides_reclaim(tmp_path, days, reclaim
 def _age(state, days):
     then = time.time() - days * 86400
     for path in sorted(state.rglob("*"), reverse=True) + [state]:
-        os.utime(path, (then, then), follow_symlinks=False)
+        # Only age ordinary fixture entries. Windows lacks no-follow utime.
+        assert not path.is_symlink() and not getattr(path, 'is_junction', lambda: False)()
+        os.utime(path, (then, then), follow_symlinks=os.utime not in os.supports_follow_symlinks)
 
 
 @pytest.mark.parametrize(("root_days", "profile_days", "reclaimed"), [(0, None, False), (None, 0, True)])
@@ -165,7 +163,11 @@ def test_symlinked_installs_reads_retention_from_the_home_not_the_link_target(tm
     (root / "config.yaml").write_text("worktrees:\n  install_state_retention_days: 0\n", encoding="utf-8")
     target = tmp_path / "bigdisk" / "installs"
     target.mkdir(parents=True)
-    (root / "installs").symlink_to(target, target_is_directory=True)
+    if os.name == 'nt':
+        import _winapi
+        _winapi.CreateJunction(str(target), str(root / 'installs'))
+    else:
+        (root / "installs").symlink_to(target, target_is_directory=True)
     state = _state(root / "installs", "aaaa", tmp_path / "unmounted" / "checkout")
     _age(state, 30)
     assert collect_orphan_install_states(root / "installs") == []

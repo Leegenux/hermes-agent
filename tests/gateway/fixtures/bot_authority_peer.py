@@ -2,7 +2,6 @@
 import asyncio
 from http.server import ThreadingHTTPServer
 import json
-import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -10,6 +9,7 @@ import threading
 
 from automation_peer import Model
 from local_recovery_probe import daemon, websocket, rpc
+from tests.gateway.fixtures.automation_env import automation_env
 from tests.waiting import async_wait_until
 
 
@@ -25,8 +25,8 @@ def probe(base):
     (home / 'config.yaml').write_text(json.dumps({'gateway': {'multiplex_profiles': False},
         'model': {'provider': 'custom', 'default': 'local-fixture', 'base_url': url},
         'auxiliary': {'title_generation': {'enabled': False}}}))
-    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED') if k in os.environ}
-    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
+    env = automation_env(root, user, home)
+    env.update(
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url)
 
     def rows():

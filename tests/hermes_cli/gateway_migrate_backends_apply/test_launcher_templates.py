@@ -7,6 +7,8 @@ Follow-up to #157403.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from hermes_cli import gateway_migrate_backends_apply as engine
@@ -71,7 +73,7 @@ def test_a_template_reading_the_launchers_environment_refuses_the_dry_run_and_th
     code = engine.cmd_apply(host, _args(json=True))
     applied = capsys.readouterr().out
     assert code == engine.EXIT_BLOCKED and host.calls == [] and _config_files(home) == files
-    assert blocker in applied and _LAUNCHER_ONLY not in applied + blocker
+    assert blocker in json.loads(applied)["plan"]["blockers"] and _LAUNCHER_ONLY not in applied + blocker
     assert not (home / "backend_migration.json").exists()
 
 

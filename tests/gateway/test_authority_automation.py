@@ -1,17 +1,15 @@
 """Completion producers must commit to the same FIFO as human input."""
-import os
 from pathlib import Path
-import subprocess
 import sys
+
+from tests.gateway.fixtures.automation_env import automation_env, run_peer
 
 
 def _probe(tmp_path, mode):
     root = Path(__file__).resolve().parents[2]
-    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED') if k in os.environ}
-    env['PYTHONPATH'] = str(root)
-    result = subprocess.run([sys.executable, str(root / 'tests/gateway/fixtures/automation_peer.py'),
-                             str(tmp_path), mode], env=env, cwd=root, stdin=subprocess.DEVNULL,
-                            capture_output=True, text=True, timeout=200, check=False)
+    env = automation_env(root, tmp_path, tmp_path / 'probe-home')
+    result = run_peer([sys.executable, str(root / 'tests/gateway/fixtures/automation_peer.py'),
+                       str(tmp_path), mode], env=env, cwd=root, timeout=200)
     assert result.returncode == 0, result.stdout + result.stderr
     print(result.stdout)
 

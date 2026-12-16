@@ -20,11 +20,21 @@ host_dir = _conformance_host_dir
 SANDBOX_HOME = "/home/tenant-sandbox"
 
 
+def _link_directory(link, target):
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
 @pytest.fixture
 def host_home(monkeypatch, tmp_path):
     home = tmp_path / "hosthome-zz9"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     return str(home)
 
 
@@ -196,7 +206,7 @@ def test_hosted_tilde_cwd_with_no_declared_home_is_no_anchor(provider, monkeypat
     works as before, and nothing about it is looked up on this host."""
     _tilde_cwd(monkeypatch, anchor)
     (host_dir.parent / "elsewhere").mkdir()
-    (host_dir / "workspace-link").symlink_to(host_dir.parent / "elsewhere", target_is_directory=True)
+    _link_directory(host_dir / "workspace-link", host_dir.parent / "elsewhere")
     monkeypatch.chdir(host_dir)
     with c._watch_host(host_dir) as touched, c._bind(A):
         results = [c.call_tool("read_file", {"path": "notes.txt"}, task_id="t"),
@@ -252,7 +262,7 @@ def test_local_recorded_tilde_cwd_still_anchors_at_the_profile_home(monkeypatch,
 
 def test_protected_instruction_check_never_resolves_a_hosted_path_on_the_host(provider, monkeypatch, host_dir):
     from tools import file_tools_write_guards as guards
-    (host_dir / "workspace-link").symlink_to(host_dir.parent, target_is_directory=True)
+    _link_directory(host_dir / "workspace-link", host_dir.parent)
 
     def unresolvable(*_args, **_kwargs):
         raise ValueError("unresolvable")
@@ -299,5 +309,5 @@ def test_local_scope_tilde_still_expands_to_the_profile_home(monkeypatch, host_h
     monkeypatch.setattr("hermes_constants.get_subprocess_home", lambda: host_home)
     for scope in (None, Scope("local", str(get_hermes_home()), Principal("local"))):
         with bind_state(scope) if scope is not None else contextlib.nullcontext():
-            assert _expand_tilde("~/notes.txt") == f"{host_home}/notes.txt"
+            assert _expand_tilde("~/notes.txt") == os.path.join(host_home, "notes.txt")
             assert _expand_tilde("~") == host_home
