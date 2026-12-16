@@ -339,6 +339,7 @@ gateway:
   restart:
     in_progress: "⏳ إعادة تشغيل البوابة قيد التنفيذ بالفعل..."
     restarting: "♻ جارٍ إعادة تشغيل البوابة. إن لم تُخطَر خلال 60 ثانية، أعِد التشغيل من وحدة التحكّم باستخدام `hermes gateway restart`."
+    blocked: "⚠️ لا تتم إعادة التشغيل: ما زالت هناك أعمال قيد التنفيذ. أرسل `/restart force` لإعادة التشغيل على أي حال — ستنقطع الأعمال الجارية."
   resume:
     db_unavailable: "قاعدة بيانات الجلسات غير متاحة."
     parse_error: "⚠️ تعذّر تحليل وسائط `/resume`: {error}.\nاستخدم علامات اقتباس حول العناوين التي تحتوي مسافات، مثال: `/resume \"Project A Plan\"`."
@@ -3561,6 +3562,7 @@ display:
     skill_action: "المهارة {action}"
     label_updated: "تم تحديث {label}"
     skill_result: "المهارة '{name}' {verb}{path}"
+    skill_size: "المهارة '{name}' بلغت {chars} حرفًا؛ انقل التفاصيل إلى references/"
     skill_verb:
       created: "أُنشئت"
       rewritten: "أُعيدت كتابتها"
