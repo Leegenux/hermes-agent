@@ -11,7 +11,8 @@ import json
 import logging
 import os
 import threading
-from contextlib import contextmanager, suppress
+from weakref import WeakValueDictionary
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
@@ -64,6 +65,17 @@ def _flock(fd, lock: bool) -> None:
 
 
 _held_locks = threading.local()  # per thread: flock is NOT re-entrant across separate fds
+_windows_file_locks = WeakValueDictionary()
+_windows_file_locks_guard = threading.Lock()
+
+
+def _windows_file_lock(path: Path):
+    key = os.path.normcase(os.path.realpath(path))
+    with _windows_file_locks_guard:
+        lock = _windows_file_locks.get(key)
+        if lock is None:
+            lock = _windows_file_locks[key] = threading.RLock()
+        return lock
 
 
 @contextmanager
@@ -79,9 +91,11 @@ def skill_file_lock(lock_path: Path):
         yield
         return
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    if msvcrt and (not lock_path.exists() or lock_path.stat().st_size == 0):
-        lock_path.write_text(" ", encoding="utf-8")  # msvcrt needs a non-empty byte range to lock
-    with open(lock_path, "r+" if msvcrt else "a+", encoding="utf-8") as fd:
+    with ExitStack() as stack:
+        if msvcrt is not None:
+            stack.enter_context(_windows_file_lock(lock_path))
+        # Open without truncating, including when another process created the sidecar first.
+        fd = stack.enter_context(open(lock_path, "a+", encoding="utf-8"))
         _flock(fd, True)
         held.add(lock_path)
         try:
