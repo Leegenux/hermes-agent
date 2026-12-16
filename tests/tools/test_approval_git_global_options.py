@@ -122,7 +122,8 @@ def test_options_outside_the_value_list_still_reach_the_subcommand():
     assert time.monotonic() - start < 2
 
 
-@pytest.mark.parametrize("value", ["$(" * 30000, "$(a " * 25000, "$(" + "(a)" * 30000, "$(" + "((a)" * 25000])
+@pytest.mark.parametrize("value", ["$(" * 30000, "$(a " * 25000, "$(" + "(a)" * 30000, "$(" + "((a)" * 25000],
+                         ids=["open", "open-with-word", "groups", "nested-groups"])
 def test_an_unclosed_nested_substitution_is_scanned_linearly(value):
     """Each `$(` nesting level is atomic: an unclosed run must fail in one pass, not re-split per level.
     The detector's parser budget refuses such a command before the rules run, so time the git rules."""
