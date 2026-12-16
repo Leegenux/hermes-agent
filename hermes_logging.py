@@ -593,6 +593,14 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
         """
         self._emit_failed = True
         exc = sys.exc_info()[1]
+        # CLH opens the lock file before acquisition. Its unlock path closes
+        # only successfully acquired locks, even with keep_file_open=False.
+        lock_stream = getattr(self, 'stream_lock', None)
+        if (lock_stream is not None and not getattr(self, 'is_locked', True)
+                and not getattr(self, '_actual_keep_lock_file_open', True)):
+            _quietly(lock_stream.close)
+            if lock_stream.closed:
+                self.stream_lock = None
         if _is_windows_concurrent_log_lock_timeout(exc):
             _warn_windows_lock_timeout_once()
             return
@@ -1034,6 +1042,11 @@ def _add_rotating_handler(
             resolved.parent.parent == existing._default_home or resolved.parent.parent in existing._profile_homes
         ):
             return
+    routers = [h for h in _queued_file_handlers if isinstance(h, _ProfileRoutingFileHandler)]
+    # A component first requested by a secondary profile shares the original
+    # default home. The router derives that home from its initial file path.
+    if routers and resolved.parent.parent in routers[0]._profile_homes:
+        path = routers[0]._default_home / 'logs' / resolved.name
     handler = _new_file_handler(
         path, level=level, max_bytes=max_bytes, backup_count=backup_count, formatter=formatter,
     )
@@ -1041,7 +1054,6 @@ def _add_rotating_handler(
         handler.addFilter(log_filter)
     # Routing already on (a second home adopted earlier): a component log added now —
     # ``mode="gateway"`` after the fact — must route too, or it takes every home's records.
-    routers = [h for h in _queued_file_handlers if isinstance(h, _ProfileRoutingFileHandler)]
     if routers:
         homes: set[Path] = set()
         for router in routers:

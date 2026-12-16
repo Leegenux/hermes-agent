@@ -269,7 +269,8 @@ class TestSetupLogging:
         default = (hermes_home / "logs" / "agent.log").read_text(encoding="utf-8-sig")
         assert "default route" in default and "once please" not in default
 
-    def test_a_component_log_added_after_routing_is_routed_too(self, hermes_home, tmp_path):
+    @pytest.mark.parametrize('from_secondary', [False, True])
+    def test_a_component_log_added_after_routing_is_routed_too(self, hermes_home, tmp_path, from_secondary):
         """setup_logging(mode="gateway") for an already-known home AFTER a second home turned
         routing on: gateway.log must be a routed writer, not a bare handler taking every home."""
         from hermes_constants import reset_hermes_home_override, set_hermes_home_override
@@ -278,7 +279,7 @@ class TestSetupLogging:
         profile_home.mkdir()
         hermes_logging.setup_logging(hermes_home=hermes_home)
         hermes_logging.setup_logging(hermes_home=profile_home)
-        hermes_logging.setup_logging(hermes_home=hermes_home, mode="gateway")
+        hermes_logging.setup_logging(hermes_home=profile_home if from_secondary else hermes_home, mode="gateway")
 
         logger = logging.getLogger("gateway.run.routed-component-test")
         token = set_hermes_home_override(profile_home)
@@ -292,6 +293,44 @@ class TestSetupLogging:
         a_log = (hermes_home / "logs" / "gateway.log").read_text()
         assert "gw-a" in a_log and "gw-b" not in a_log
         assert "gw-b" in (profile_home / "logs" / "gateway.log").read_text()
+        import shutil
+        shutil.rmtree(profile_home)
+        token = set_hermes_home_override(profile_home)
+        try:
+            logger.info('gw-after-delete')
+        finally:
+            reset_hermes_home_override(token)
+        hermes_logging.flush_log_queue()
+        assert 'gw-after-delete' in (hermes_home / 'logs' / 'gateway.log').read_text()
+        assert not profile_home.exists()
+
+    @pytest.mark.platforms('windows')
+    def test_failed_profile_log_lock_does_not_block_removal(self, tmp_path, monkeypatch):
+        import concurrent_log_handler
+        import subprocess
+
+        home = tmp_path / 'secondary'
+        handler = hermes_logging._new_file_handler(
+            home / 'logs' / 'agent.log', level=logging.INFO, max_bytes=1024,
+            backup_count=1, formatter=logging.Formatter('%(message)s'), removable=True,
+        )
+        attempts = []
+
+        def unavailable(stream, flags):
+            attempts.append(stream)
+            raise OSError('lock unavailable')
+
+        try:
+            with monkeypatch.context() as patcher:
+                patcher.setattr(concurrent_log_handler, 'lock', unavailable)
+                patcher.setattr(hermes_logging, '_windows_lock_timeout_warned', False)
+                handler.handle(logging.LogRecord('t', logging.INFO, __file__, 0, 'blocked', (), None))
+            assert attempts
+            subprocess.run([sys.executable, '-B', '-c', 'import shutil, sys; shutil.rmtree(sys.argv[1])', str(home)],
+                           check=True, timeout=15)
+            assert not home.exists()
+        finally:
+            handler.close()
 
     def test_profile_routing_falls_back_when_profile_home_deleted(
         self, hermes_home, tmp_path, capsys
