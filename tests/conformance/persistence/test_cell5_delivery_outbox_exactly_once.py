@@ -325,7 +325,9 @@ class Cell:
             assert child.poll() is None, f"{what}: exited early rc={child.returncode}"
         finally:
             kill9_and_reap(child)
-        assert child.returncode == -9, f"{what}: not SIGKILLed (rc={child.returncode})"
+        # Popen.kill() uses TerminateProcess(handle, 1) on Windows.
+        expected = 1 if os.name == "nt" else -9
+        assert child.returncode == expected, f"{what}: unexpected kill status (rc={child.returncode})"
 
     def journal_entries(self) -> list[dict]:
         if not self.journal.exists():

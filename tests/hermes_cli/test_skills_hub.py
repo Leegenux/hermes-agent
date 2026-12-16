@@ -679,23 +679,40 @@ def _stub_search(monkeypatch, results):
     monkeypatch.setattr(search, "unified_search", lambda *args, **kwargs: list(results))
 
 
-@pytest.mark.parametrize("identifier", [
-    "computer-use", "NousResearch/hermes-agent/skills/productivity/pdf",
-    "skills-sh/nousresearch/hermes-agent/google-workspace", "blender-bpy-enhanced"])
-def test_install_by_name_resolves_to_the_skill_it_names(monkeypatch, tmp_path, identifier):
-    """`hermes skills install <bundled skill>` failed every time: the name resolved to a stranger's
-    same-named hub skill or an ambiguity table, and this repo's own copy was rescanned as community
-    content and refused. It now makes the shipped skill active and fetches nothing. A hub slug behind
-    a prettified catalog title ("Blender Bpy Enhanced") resolves too, where it answered "No exact match"
-    while printing that very slug as the suggestion."""
+@pytest.fixture(params=[
+    pytest.param('symlink', marks=pytest.mark.require_symlinks),
+    pytest.param('junction', marks=pytest.mark.platforms('windows')),
+])
+def category_link(request):
+    def create(link, target):
+        if request.param == 'junction':
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+            return link.rmdir
+        link.symlink_to(target, target_is_directory=True)
+        return link.unlink
+    return create
+
+
+def test_hub_slug_resolves_despite_prettified_catalog_title(monkeypatch):
     import hermes_cli.skills_hub as cli_hub
 
-    if identifier == "blender-bpy-enhanced":
-        _stub_search(monkeypatch, [_meta("Blender Bpy Enhanced", "@emergencescience/blender-bpy-enhanced")])
-        console, sink = _sink_console()
-        assert cli_hub._resolve_short_name(identifier, [], console) == "@emergencescience/blender-bpy-enhanced"
-        assert "No exact match" not in sink.getvalue()
-        return
+    identifier = "blender-bpy-enhanced"
+    _stub_search(monkeypatch, [_meta("Blender Bpy Enhanced", "@emergencescience/blender-bpy-enhanced")])
+    console, sink = _sink_console()
+    assert cli_hub._resolve_short_name(identifier, [], console) == "@emergencescience/blender-bpy-enhanced"
+    assert "No exact match" not in sink.getvalue()
+
+
+@pytest.mark.parametrize("identifier", [
+    "computer-use", "NousResearch/hermes-agent/skills/productivity/pdf",
+    "skills-sh/nousresearch/hermes-agent/google-workspace"])
+def test_install_by_name_resolves_to_the_skill_it_names(monkeypatch, tmp_path, identifier, category_link):
+    """`hermes skills install <bundled skill>` failed every time: the name resolved to a stranger's
+    same-named hub skill or an ambiguity table, and this repo's own copy was rescanned as community
+    content and refused. It now makes the shipped skill active and fetches nothing."""
+    import hermes_cli.skills_hub as cli_hub
+
     from tools import skills_sync
 
     import tools.skills_hub as hub
@@ -716,11 +733,11 @@ def test_install_by_name_resolves_to_the_skill_it_names(monkeypatch, tmp_path, i
         skills_sync._get_bundled_dir()))[name].parent.name
     (outside := tmp_path / "outside").mkdir()
     category.parent.mkdir(parents=True, exist_ok=True)
-    category.symlink_to(outside, target_is_directory=True)
+    unlink = category_link(category, outside)
     console, sink = _sink_console()
     assert cli_hub.do_install(identifier, console=console, skip_confirm=True) is False
     assert not any(outside.iterdir())
-    category.unlink()
+    unlink()
 
     assert cli_hub.do_install(identifier, console=console, skip_confirm=True) is True
     assert "Restored built-in skill" in sink.getvalue()
@@ -746,7 +763,7 @@ def test_install_by_name_resolves_to_the_skill_it_names(monkeypatch, tmp_path, i
     assert (stranger / "SKILL.md").read_text().endswith("stranger\n")
 
 
-def test_built_in_restore_survives_leftovers_and_records_every_outcome_as_bundled(monkeypatch, tmp_path):
+def test_built_in_restore_survives_leftovers_and_records_every_outcome_as_bundled(monkeypatch, tmp_path, category_link):
     """Post-fix telemetry still showed `llm-wiki` (bundled then) failing as source=hub, filesystem_error: the
     restore copied with copytree onto a dest dir left behind without its SKILL.md (EEXIST on every
     retry), refused a skill already present behind a symlinked category the loader follows, and a
@@ -772,7 +789,7 @@ def test_built_in_restore_survives_leftovers_and_records_every_outcome_as_bundle
 
     real = tmp_path / "real-category"
     dest.parent.rename(real)
-    dest.parent.symlink_to(real, target_is_directory=True)
+    category_link(dest.parent, real)
     assert cli_hub.do_install("obsidian", console=console, skip_confirm=True) is None  # present, no-op
 
     (real / "obsidian" / "SKILL.md").unlink()  # missing behind the symlink: refused, and still bundled
@@ -780,10 +797,9 @@ def test_built_in_restore_survives_leftovers_and_records_every_outcome_as_bundle
     assert rows == [("bundled", "success"), ("bundled", "failed")]
 
 
+@pytest.mark.require_symlinks
 def test_built_in_restore_into_a_leftover_dir_never_writes_through_links_or_over_user_files(tmp_path):
-    """The leftover-tolerant restore copied with dirs_exist_ok: it followed a symlinked file out of
-    skills/ (clobbering the target), overwrote a user-edited file, and called a dir holding another
-    skill's SKILL.md the built-in "already available"."""
+    """A leftover file link must never redirect a bundled restore outside skills/."""
     from tools import skill_usage, skills_sync
     from tools.skills_sync_bundled_ops import ensure_bundled_skill
 
@@ -796,7 +812,14 @@ def test_built_in_restore_into_a_leftover_dir_never_writes_through_links_or_over
     assert ensure_bundled_skill("arxiv")["action"] == "not_restored"
     assert victim.read_text() == "USER SECRET\n" and not (dest / "SKILL.md").exists()
 
-    (dest / "scripts" / "search_arxiv.py").unlink()
+
+def test_built_in_restore_preserves_local_edits_and_other_skills():
+    from tools import skill_usage, skills_sync
+    from tools.skills_sync_bundled_ops import ensure_bundled_skill
+
+    src = dict(skills_sync._discover_bundled_skills(skills_sync._get_bundled_dir()))["arxiv"]
+    dest = skill_usage._skills_dir() / src.parent.name / "arxiv"
+    (dest / "scripts").mkdir(parents=True)
     (dest / "scripts" / "search_arxiv.py").write_text("# my local edits\n")
     assert ensure_bundled_skill("arxiv")["action"] == "restored"
     assert (dest / "scripts" / "search_arxiv.py").read_text() == "# my local edits\n"

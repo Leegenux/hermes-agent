@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 import traceback
 from tests.fixtures.storage_read import transcript_rows
@@ -20,7 +21,7 @@ auxiliary:
 quick_commands:
   probe-exec:
     type: exec
-    command: "touch {marker} && touch relative-exec-ran && echo QUICK_EXEC_OK"
+    command: {command}
 '''
 
 
@@ -36,7 +37,8 @@ async def probe(mode):
 
     home = Path(os.environ['HERMES_HOME'])
     marker = home / 'quick-exec-ran'
-    (home / 'config.yaml').write_text(_CONFIG.format(marker=marker), encoding='utf-8')
+    command = f'touch {shlex.quote(marker.as_posix())} && touch relative-exec-ran && echo QUICK_EXEC_OK'
+    (home / 'config.yaml').write_text(_CONFIG.format(command=json.dumps(command)), encoding='utf-8')
     runner = GatewayRunner()
     authority = await initialize_session_authority(runner, profile_id=str(home), instance_id='routes')
     api = await start_gateway_api(runner)

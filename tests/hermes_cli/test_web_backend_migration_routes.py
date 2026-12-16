@@ -54,6 +54,10 @@ class FakeHost(SystemHost):
     def unit_props(self, unit, scope):
         return {"UnitFileState": "enabled", "ActiveState": "active", "ControlGroup": f"/fake/{unit}"}
 
+    def unit_launcher_env(self, unit, scope):
+        # The fake unit supplies its settings through ExecStart, not Environment=.
+        return {}
+
     def process_env(self, pid):
         return {"HERMES_DASHBOARD_BASIC_AUTH_USERNAME": "spike", "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD": _PASSWORD}
 
@@ -645,7 +649,7 @@ def test_manual_steps_name_the_profile(home, work, spawned, monkeypatch):
     steps = client.get("/api/gateway/migrate/backends/status", params={"profile": "work"}).json()["manual_steps"]
     commands = [s for s in steps if "hermes " in s]
     assert commands and all("hermes -p work " in s for s in commands), steps
-    assert any(str(work / "config.yaml") in s for s in steps)  # paths are left alone
+    assert any(str(work / "config.yaml") in s.replace('/', os.sep) for s in steps)
 
 
 def test_qualify_adds_the_profile_once_and_leaves_paths_and_units_alone():
@@ -669,8 +673,11 @@ def test_commands_carry_the_engines_root_pin_for_a_profile_outside_the_standard_
     """A home outside ``~/.hermes`` needs ``HERMES_HOME=ROOT hermes -p NAME``: the routes take the engine's
     spelling (``hermes_command``) for every command they offer, and hand the card the ones it shows."""
     monkeypatch.setattr(gateway_migrate_backends_plan, "_is_standard_root", _IS_STANDARD_ROOT)  # a temp root
-    pinned = gateway_migrate_backends_plan.hermes_command(str(work))
-    assert pinned.startswith("HERMES_HOME=") and pinned.endswith(" hermes -p work"), pinned
+    pinned = gateway_migrate_backends_plan.hermes_command(str(work), powershell=os.name == 'nt')
+    if os.name == 'nt':
+        assert pinned == "$env:HERMES_HOME='" + str(home).replace("'", "''") + "'; hermes -p work"
+    else:
+        assert pinned.startswith("HERMES_HOME=") and pinned.endswith(" hermes -p work"), pinned
     client = _client(home, monkeypatch)
     plan = client.get("/api/gateway/migrate/backends/plan?profile=work").json()
     status = client.get("/api/gateway/migrate/backends/status?profile=work").json()

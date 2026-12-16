@@ -4,7 +4,10 @@ and Desktop/dashboard get the findings back and retry with ``force``. Before thi
 verdict with no way past it and told the user to pass a ``--force`` flag the command did not have."""
 from __future__ import annotations
 
+import os
+from pathlib import Path
 import subprocess
+import tempfile
 from types import SimpleNamespace
 
 import pytest
@@ -13,8 +16,19 @@ from tests.hermes_cli import test_plugin_update_transaction as _tx
 from tests.pm import test_plugin_survival_contract as _survival
 
 # Shared fixtures, bound by assignment so the test parameters that request them are not import shadows.
-installed, admission_env = _tx.installed, _survival.admission_env
+installed = _tx.installed
 _commit, _head, _version = _tx._commit, _tx._head, _tx._version
+
+
+@pytest.fixture
+def admission_env(tmp_path, monkeypatch):
+    # Shorten only the PM transaction. The session logger owns a lock under pytest's home.
+    provision = _survival.admission_env.__wrapped__
+    if os.name != 'nt':
+        yield provision(tmp_path, monkeypatch)
+        return
+    with tempfile.TemporaryDirectory(prefix='pm-') as directory:
+        yield provision(Path(directory).resolve(), monkeypatch)
 
 
 def _caution_release(repo) -> str:

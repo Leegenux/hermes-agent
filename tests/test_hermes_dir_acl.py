@@ -12,6 +12,18 @@ import pytest
 import hermes_dir_acl
 
 
+def _directory_link(link: Path, target: Path) -> None:
+    """Use a real directory reparse point even without Windows symlink privileges."""
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        if os.name != "nt" or exc.winerror != 1314:
+            raise
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    assert link.samefile(target)
+
+
 @pytest.mark.platforms("posix")
 def test_off_windows_it_is_plain_mkdir(tmp_path, monkeypatch):
     calls = []
@@ -106,7 +118,7 @@ def test_make_user_dir_refuses_an_existing_leaf_that_is_a_link(elevated_windows,
     home, outside, touched = elevated_windows
     (home / "cache").mkdir()
     planted = home / "cache" / "images"
-    planted.symlink_to(outside, target_is_directory=True)
+    _directory_link(planted, outside)
     with caplog.at_level("WARNING", logger="hermes_dir_acl"):
         hermes_dir_acl.make_user_dir(planted, parents=True, exist_ok=True)
         hermes_dir_acl.make_user_dir(planted, parents=True, exist_ok=True)
@@ -116,7 +128,7 @@ def test_make_user_dir_refuses_an_existing_leaf_that_is_a_link(elevated_windows,
 
 def test_make_user_dir_refuses_a_link_among_its_ancestors_in_the_home(elevated_windows):
     home, outside, touched = elevated_windows
-    (home / "cache").symlink_to(outside, target_is_directory=True)
+    _directory_link(home / "cache", outside)
     made = hermes_dir_acl.make_user_dir(home / "cache" / "images" / "x", parents=True, exist_ok=True)
     assert made.is_dir()  # the mkdir itself still happens (it lands where the user's own link points)
     assert touched == [], "a grant went through a planted link"
@@ -125,7 +137,7 @@ def test_make_user_dir_refuses_a_link_among_its_ancestors_in_the_home(elevated_w
 def test_grant_user_access_refuses_a_link_directly(elevated_windows):
     home, outside, touched = elevated_windows
     link = home / "logs"
-    link.symlink_to(outside, target_is_directory=True)
+    _directory_link(link, outside)
     assert hermes_dir_acl.grant_user_access(link) is False
     assert hermes_dir_acl.grant_user_access(link / "deeper") is False
     assert touched == []
@@ -136,7 +148,7 @@ def test_make_user_dir_still_grants_real_dirs_under_a_linked_home(tmp_path, monk
     real = tmp_path / "real-home"
     real.mkdir()
     linked = tmp_path / "linked-home"
-    linked.symlink_to(real, target_is_directory=True)
+    _directory_link(linked, real)
     monkeypatch.setenv("HERMES_HOME", str(linked))
     monkeypatch.setattr(hermes_dir_acl, "process_is_elevated", lambda: True)
     monkeypatch.setattr(hermes_dir_acl, "_granted", set())
@@ -153,8 +165,8 @@ def test_tree_walk_skips_symlinks_and_never_enters_them(tmp_path):
     (root / "a" / "f.txt").write_text("x")
     outside = tmp_path / "outside"
     (outside / "deep").mkdir(parents=True)
-    (root / "a" / "jn").symlink_to(outside, target_is_directory=True)
-    (root / "flink").symlink_to(outside / "deep")
+    _directory_link(root / "a" / "jn", outside)
+    _directory_link(root / "flink", outside / "deep")
     skipped = []
     seen = {p.relative_to(root).as_posix(): d for p, d in hermes_dir_acl.iter_tree_without_reparse_points(root, skipped)}
     assert seen == {".": True, "a": True, "a/b": True, "a/f.txt": False}
@@ -186,7 +198,7 @@ def test_tree_grant_never_touches_a_target_outside_the_home(elevated_windows):
     home, outside, touched = elevated_windows
     (home / "sessions").mkdir()
     (home / "sessions" / "s.json").write_text("{}")
-    (home / "sessions" / "jn").symlink_to(outside, target_is_directory=True)
+    _directory_link(home / "sessions" / "jn", outside)
     (home / "hardlink.exe").hardlink_to(outside / "app.exe")
     granted, skipped, failed = hermes_dir_acl.grant_tree_user_access(home)
     assert _escapes(touched, outside) == [] and failed == []
@@ -210,7 +222,7 @@ def test_icacls_fallback_refuses_any_link_in_the_subtree(tmp_path, monkeypatch, 
     root = tmp_path / "home"
     root.mkdir()
     if shape.startswith("symlink"):
-        (root / "a-link").symlink_to(outside, target_is_directory=True)
+        _directory_link(root / "a-link", outside)
         if shape == "symlink-before-a-file":
             (root / "z-file").write_text("x")
     elif shape == "hardlink-only":
@@ -290,7 +302,7 @@ def test_repairing_an_existing_dir_also_grants_what_is_already_inside_it(tmp_pat
     (locks / "telegram-bot-token-x.lock").write_text("{}")
     outside = tmp_path / "outside"
     outside.mkdir()
-    (locks / "jn").symlink_to(outside, target_is_directory=True)
+    _directory_link(locks / "jn", outside)
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(hermes_dir_acl, "_granted", set())
     writes = []
@@ -324,7 +336,7 @@ def test_icacls_tree_fallback_walks_the_tree_once(tmp_path, monkeypatch):
         (home / f).write_text("x")
     outside = tmp_path / "outside"
     outside.mkdir()
-    (home / "dirty" / "jn").symlink_to(outside, target_is_directory=True)
+    _directory_link(home / "dirty" / "jn", outside)
     monkeypatch.setattr(hermes_dir_acl, "_grant_with_pywin32", _no_pywin32)
     monkeypatch.setattr(hermes_dir_acl, "_whoami_sid", lambda: "S-1-5-21-1-2-3-1001")
     calls = []
