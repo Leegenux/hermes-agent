@@ -118,6 +118,14 @@ def _target_tree_paths(git_cmd: list[str], cwd: Path, refs) -> Optional[tuple[se
         read_any = True
     if not read_any:
         return None
+    # A ported patch can replace a local-only file even when no upstream
+    # tree contains it. Preserve the previous copy in the scoped stash.
+    from hermes_cli import update_local_patches
+    if update_local_patches.enabled(cwd):
+        current = _git_quiet(git_cmd, ['rev-parse', '--verify', 'HEAD'], cwd, text=True)
+        if current is None or current.returncode:
+            raise RuntimeError('Cannot select the local patch manifest for autostash')
+        files.update(update_local_patches.registered_paths(cwd, current.stdout.strip()))
     dirs = {p.rsplit("/", i)[0] for p in files for i in range(1, p.count("/") + 1)}
     return files, dirs
 

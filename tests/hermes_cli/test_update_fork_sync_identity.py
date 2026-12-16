@@ -97,6 +97,21 @@ def _fork_behind_upstream(tmp_path, monkeypatch):
     return clone, commits
 
 
+def test_incompatible_upstream_patches_keep_fork_at_origin(tmp_path, monkeypatch):
+    from hermes_cli import update_local_patches
+    clone, commits = _fork_behind_upstream(tmp_path, monkeypatch)
+    checked = []
+
+    def refuse(root, target):
+        checked.append((root, target))
+        raise RuntimeError('patch conflict')
+
+    monkeypatch.setattr(update_local_patches, 'check_target', refuse)
+    assert _sync_with_upstream_if_needed(['git'], clone, assume_yes=True) is False
+    assert checked == [(clone, commits[2])]
+    assert _git(clone, 'rev-parse', 'HEAD') == commits[1]
+
+
 def test_an_upstream_sync_whose_marker_cannot_be_written_never_moves_the_tree(tmp_path, monkeypatch):
     """The fork fast-forward is a tree move like the pull: no marker, no merge (F24)."""
     from hermes_cli import update_cmd_commit
