@@ -51,7 +51,8 @@ def _message(file_path, *, as_document):
 
 
 def _stored(root, kind="videos"):
-    path = root / TOKEN / kind / "file_7.MOV"
+    # NTFS cannot represent a bot token's colon. Use the supported per-bot mount.
+    path = (root if os.name == 'nt' else root / TOKEN) / kind / "file_7.MOV"
     path.parent.mkdir(parents=True)
     path.write_bytes(DATA)
     return path
@@ -95,7 +96,7 @@ async def test_without_the_root_the_download_path_is_unchanged(tmp_path):
 def test_mapping_bounds(tmp_path):
     root = tmp_path / "mount"
     stored = _stored(root)
-    (root / "videos").mkdir()
+    (root / "videos").mkdir(exist_ok=True)
     (root / "videos" / "flat.MOV").write_bytes(DATA)
     secret = tmp_path / "secret.txt"
     secret.write_text("x")
