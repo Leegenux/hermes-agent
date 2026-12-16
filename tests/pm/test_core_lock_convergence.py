@@ -12,6 +12,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -29,11 +30,22 @@ def _versions(lock: Path, name: str) -> list[str]:
 
 
 @pytest.fixture
-def update(tmp_path, monkeypatch):
+def generation_workspace(tmp_path):
+    if sys.platform != 'win32':
+        yield tmp_path
+        return
+    # Only the PM generation needs a short path. Keep pytest's log home separate.
+    with tempfile.TemporaryDirectory(prefix='gen-') as root:
+        yield Path(root).resolve()
+
+
+@pytest.fixture
+def update(generation_workspace, monkeypatch):
     """Core needs pkga, which needs pkgb>=1.2,<2; core's lock starts at pkgb 1.2."""
     import pm.install
     import pm.paths
 
+    tmp_path = generation_workspace
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     _fixtures._wheel(wheels, "pkga", "1.0", ["pkgb>=1.2,<2"])

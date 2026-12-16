@@ -98,8 +98,8 @@ def _child(definitions, code, *, setup=""):
         + textwrap.dedent(code)
     )
     return subprocess.run(
-        [sys.executable, "-I", "-B", "-c", script],
-        input=json.dumps(definitions), capture_output=True, text=True, timeout=30,
+        [sys.executable, "-I", "-B", "-X", "utf8", "-c", script],
+        input=json.dumps(definitions), capture_output=True, encoding="utf-8", timeout=30,
         check=False,
     )
 

@@ -8,7 +8,9 @@ visits the repos the ACTIVE profile registered (I7); a non-interactive exit neve
 
 import hashlib
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -32,10 +34,12 @@ def repo(tmp_path):
     _git(["init", "-q", "--bare", "-b", "main", str(origin)], tmp_path)
     clone = tmp_path / "repo"
     _git(["init", "-q", "-b", "main", str(clone)], tmp_path)
+    # Internal Git probes ignore system config. Keep the explicit .gitattributes CRLF case below.
+    _git(["config", "core.autocrlf", "false"], clone)
     (clone / ".gitignore").write_text(".worktrees/\nnode_modules/\n", encoding="utf-8")
     (clone / ".gitattributes").write_text("*.txt text eol=crlf\n", encoding="utf-8")
     (clone / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
-    (clone / "b.py").write_text("x = 1\n", encoding="utf-8")
+    (clone / "b.py").write_bytes(b"x = 1\n")  # the index-only patch below has LF context
     _git(["add", "-A"], clone)
     _git(["commit", "-qm", "init"], clone)
     _git(["remote", "add", "origin", str(origin)], clone)
@@ -63,7 +67,11 @@ def _idle(path, hours=100):
     git_dir = Path(_git(["rev-parse", "--absolute-git-dir"], path))
     for item in [*path.rglob("*"), git_dir / "HEAD", git_dir / "logs" / "HEAD", path]:
         if item.exists():
-            os.utime(item, (stamp, stamp), follow_symlinks=False)
+            if os.utime in os.supports_follow_symlinks:
+                os.utime(item, (stamp, stamp), follow_symlinks=False)
+            elif not item.is_symlink() and not (getattr(item.lstat(), "st_file_attributes", 0)
+                                                & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                os.utime(item, (stamp, stamp))
 
 
 def _archives(repo):
@@ -192,6 +200,7 @@ def test_a_tree_resumed_mid_sweep_is_never_removed(repo, monkeypatch, capsys):
         return arc
 
     monkeypatch.setattr(worktree_archive, "snapshot_worktree", snapshot_then_user_returns)
+    started = time.monotonic()
     try:
         plan, actions = worktree_cmd._sweep(str(repo), dry_run=False)
     finally:
@@ -203,8 +212,10 @@ def test_a_tree_resumed_mid_sweep_is_never_removed(repo, monkeypatch, capsys):
     assert second.exists() and (second / "notes.md").read_text(encoding="utf-8-sig") == "uncommitted\n"
     assert staged.exists() and _git(["show", ":b.py"], staged) == "NEW STAGED CONTENT"
     assert sorted(ref.rsplit("/", 1)[-1] for ref in _archives(repo)) == ["lane-a", "lane-staged"]
-    assert sorted(actions) == ["archived, kept (changed 0s ago) → refs/hermes/archive/lane-a",
-                               "archived, kept (staged changes since the snapshot) → refs/hermes/archive/lane-staged"]
+    edited, staged_action = sorted(actions)
+    age = re.fullmatch(r"archived, kept \(changed (\d+)s ago\) → refs/hermes/archive/lane-a", edited)
+    assert age and int(age[1]) <= time.monotonic() - started + 1, edited
+    assert staged_action == "archived, kept (staged changes since the snapshot) → refs/hermes/archive/lane-staged"
 
 
 def test_dirty_submodule_work_is_never_archived_away(repo, tmp_path, monkeypatch):
@@ -241,7 +252,9 @@ def test_dirty_submodule_work_is_never_archived_away(repo, tmp_path, monkeypatch
     _git(["submodule", "deinit", "-q", "sub"], trees["lane-deinit"])
     for tree in trees.values():
         _idle(tree)
-    late_file, late_bytes = trees["lane-late"] / "sub" / "file.txt", [b"base\n"]
+    late_file = trees["lane-late"] / "sub" / "file.txt"
+    late_bytes = [late_file.read_bytes()]
+    assert late_bytes[0] in (b"base\n", b"base\r\n")
     real_snapshot = worktree_archive.snapshot_worktree
 
     def snapshot_then_submodule_edit(repo_root, wt_path, **kw):
@@ -295,7 +308,7 @@ def _case_ignored_repo(repo, wt):
 
 def _case_untracked_hidden(repo, wt):
     _git(["config", "status.showUntrackedFiles", "no"], repo)
-    (wt / "new_work.py").write_text("UNTRACKED WORK\n", encoding="utf-8")
+    (wt / "new_work.py").write_bytes(b"UNTRACKED WORK\n")
     return {"new_work.py": b"UNTRACKED WORK\n"}, None
 
 

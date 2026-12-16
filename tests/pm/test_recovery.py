@@ -159,7 +159,19 @@ def test_repair_restores_recorded_plugin_dependencies_without_config(tmp_path, m
     assert config.read_bytes() == config_before
 
 
-def test_uncertain_profile_selection_skips_sync_but_not_admission_or_recorded_repair(tmp_path, monkeypatch, recovery_graph, caplog):
+@pytest.fixture
+def repair_home(tmp_path):
+    if os.name != "nt":
+        yield tmp_path / "home"
+        return
+    # The profile's generated workspace nests its package source below two generation IDs.
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="repair-") as root:
+        yield Path(root).resolve() / "home"
+
+
+def test_uncertain_profile_selection_skips_sync_but_not_admission_or_recorded_repair(tmp_path, monkeypatch, recovery_graph, caplog, repair_home):
     from pm import paths
     from hermes_cli.plugins_admission import AdmissionRefused, admit_plugin_set_change
     from pm.environments import install_state_dir, selected_venv, site_packages
@@ -170,11 +182,11 @@ def test_uncertain_profile_selection_skips_sync_but_not_admission_or_recorded_re
     uv = shutil.which("uv")
     assert uv
     core, original_plugin = recovery_graph
-    home = tmp_path / "home"
+    home = repair_home
     sibling = home / "profiles" / "worker"
     plugin = sibling / "plugins" / "worker-deps"
     plugin.parent.mkdir(parents=True)
-    original_plugin.rename(plugin)
+    shutil.move(original_plugin, plugin)
     active_config = home / "config.yaml"
     active_config.write_text("plugins:\n  enabled: []\n", encoding="utf-8")
     sibling_config = sibling / "config.yaml"

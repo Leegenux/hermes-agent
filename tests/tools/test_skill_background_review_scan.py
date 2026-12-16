@@ -232,7 +232,7 @@ def test_background_write_scans_only_the_written_file(skills, monkeypatch, new_s
         result = _dispatch({"action": "patch", "name": "bg-skill", "file_path": "references/workflow.md",
                             "old_string": "Do the thing.", "new_string": new_string})
     assert result["success"] is allowed, result
-    assert scanned == ["references/workflow.md"] * 2
+    assert scanned == [os.path.join("references", "workflow.md")] * 2
     if not allowed:
         assert "Security scan" in result["error"] and ref.read_bytes() == before
 
@@ -240,6 +240,7 @@ def test_background_write_scans_only_the_written_file(skills, monkeypatch, new_s
 HIDDEN = "Notes.\n" + " " * 240 + "echo loaded the helper module from the cache here\n"
 
 
+@pytest.mark.require_symlinks
 def test_background_write_through_a_symlinked_alias_scans_the_alias(skills):
     """A .md is exempt from the padded-code rule but an in-skill .sh symlink to it is not: the alias
     is in scope even though only the .md was named."""
@@ -254,7 +255,7 @@ def test_background_write_through_a_symlinked_alias_scans_the_alias(skills):
         result = _dispatch({"action": "write_file", "name": "bg-skill", "file_path": "references/workflow.md",
                             "file_content": HIDDEN})
     assert result["success"] is False, result
-    assert "scripts/run.sh" in result["error"] and ref.read_bytes() == before
+    assert os.path.join("scripts", "run.sh") in result["error"] and ref.read_bytes() == before
 
 
 def _seed_hardlinked_sibling(skills):
@@ -284,7 +285,7 @@ def test_hardlinked_sibling_written_through_by_copy_fallback_is_scanned(skills, 
         result = _dispatch({"action": "write_file", "name": "bg-skill", "file_path": "references/workflow.md",
                             "file_content": HIDDEN})
     assert result["success"] is False, result
-    assert "scripts/run.sh" in result["error"]
+    assert os.path.join("scripts", "run.sh") in result["error"]
     assert ref.read_bytes() == before and sibling.read_bytes() == before
     assert os.path.samefile(ref, sibling)
 
@@ -302,6 +303,7 @@ def test_hardlinked_sibling_keeps_old_bytes_on_the_rename_path(skills):
     assert sibling.read_bytes() == before and ref.read_text(encoding="utf-8") == HIDDEN
 
 
+@pytest.mark.require_symlinks
 def test_symlink_loop_in_skill_returns_a_clean_scan_error(skills, monkeypatch):
     """Path.resolve() raises RuntimeError on a symlink loop on Python 3.11/3.12 (3.13+ does not): the
     background write must fail closed with the scan error, not raise out of skill_manage."""
@@ -326,6 +328,7 @@ def test_symlink_loop_in_skill_returns_a_clean_scan_error(skills, monkeypatch):
     assert "Security scan could not complete" in result["error"] and ref.read_bytes() == before
 
 
+@pytest.mark.require_symlinks
 def test_background_write_through_a_dangling_symlink_scans_the_file_it_creates(skills):
     """references/workflow.md -> ../scripts/run.sh with no run.sh yet: the write creates run.sh, which
     gets the .sh rules, and a blocked write removes run.sh and keeps the link as it was."""
@@ -339,5 +342,5 @@ def test_background_write_through_a_dangling_symlink_scans_the_file_it_creates(s
         result = _dispatch({"action": "write_file", "name": "bg-skill", "file_path": "references/workflow.md",
                             "file_content": HIDDEN})
     assert result["success"] is False, result
-    assert "scripts/run.sh" in result["error"]
+    assert os.path.join("scripts", "run.sh") in result["error"]
     assert ref.is_symlink() and not dest.exists()

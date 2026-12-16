@@ -9,12 +9,40 @@ boot must clear those corpses without touching intentional fixed-port serves
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from hermes_cli.dashboard_procs import (
-    _is_desktop_local_serve_cmdline,
-    _reap_orphaned_desktop_local_serves,
-)
+import pytest
+
+from hermes_cli import dashboard_procs
+from hermes_cli.dashboard_procs import _is_desktop_local_serve_cmdline
+
+
+def _reap_orphaned_desktop_local_serves(**kwargs):
+    if os.name != 'nt':
+        return dashboard_procs._reap_orphaned_desktop_local_serves(**kwargs)
+    # Select the POSIX policy only in this module. Keep sys.platform real elsewhere.
+    with patch.object(dashboard_procs, 'sys', SimpleNamespace(platform='linux')):
+        return dashboard_procs._reap_orphaned_desktop_local_serves(**kwargs)
+
+
+@pytest.fixture(autouse=True)
+def isolate_process_table(monkeypatch):
+    monkeypatch.delenv('HERMES_DESKTOP_CHILD_PID', raising=False)
+    if os.name != 'nt':
+        return
+    monkeypatch.setattr(dashboard_procs, '_posix_descendants', lambda roots: {})
+    monkeypatch.setattr('psutil.pid_exists', lambda pid: False)
+
+
+@pytest.mark.platforms('windows')
+def test_windows_leaves_tree_cleanup_to_desktop(monkeypatch):
+    def unexpected_scan(*args, **kwargs):
+        pytest.fail('Windows must not scan for POSIX orphans')
+
+    monkeypatch.setattr(dashboard_procs, '_scan_dashboard_processes', unexpected_scan)
+    assert dashboard_procs._reap_orphaned_desktop_local_serves() == {
+        'matched': [], 'killed': [], 'failed': []}
 
 
 def test_desktop_local_serve_shape_matches_ephemeral_loopback():

@@ -2,14 +2,16 @@
 import asyncio
 from http.server import ThreadingHTTPServer
 import json
-import os
 from pathlib import Path
 import sqlite3
 import sys
 import threading
 
+import psutil
+
 from automation_peer import Model
 from local_recovery_probe import daemon, websocket, rpc
+from tests.gateway.fixtures.automation_env import automation_env
 from tests.waiting import async_wait_until
 
 
@@ -32,9 +34,8 @@ def probe(base, source):
         'terminal': {'cwd': str(home)}, 'approvals': {'mode': 'off'},
         'auxiliary': {'title_generation': {'enabled': False}}}
     (home / 'config.yaml').write_text(json.dumps(cfg))
-    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED') if k in os.environ}
-    env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
-        OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')
+    env = automation_env(root, user, home)
+    env.update(OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')
 
     def rows():
         with sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True) as db:
@@ -113,9 +114,24 @@ def probe(base, source):
             assert 'REAL_TERMINAL_COMPLETION' in json.dumps(model.requests)
             if restart:
                 model.gate.touch()
-                await wait(lambda: any(r['principal_id'].startswith('automation:') for r in rows()))
-                assert rows()[-1]['status'] == 'queued', rows()
-                return {'session_id': sid, 'committed': rows()}
+                ready = home / 'before-first-claim.json'
+                await wait(lambda: ready.exists() or proc.poll() is not None or bool(completion_turns()))
+                assert proc.poll() is None and ready.exists(), 'daemon did not block before the first claim'
+                committed = rows()
+                automatic = [r for r in committed if r['principal_id'].startswith('automation:')]
+                assert len(automatic) == 1 and automatic[0]['status'] == 'queued', automatic
+                assert automatic[0]['target_session_id'] == sid and automatic[0] == committed[-1]
+                # A Windows venv launcher can own the Python process serving identify.
+                owner = psutil.Process(desc['pid'])
+                assert owner.pid == proc.pid or (sys.platform == 'win32' and owner.ppid() == proc.pid)
+                assert json.loads(ready.read_text()) == [owner.pid, automatic[0]['admission_id']]
+                assert not completion_turns() and not notes()
+                assert proc.poll() is None and owner.is_running()
+                proc.kill()
+                proc.wait(timeout=10)
+                owner.wait(timeout=10)
+                assert not owner.is_running()
+                return {'session_id': sid, 'committed': committed}
             await submit('held', 'HOLD_AUTOMATION')
             assert await asyncio.to_thread(model.blocked.wait, 20)
             await submit('follower', 'HUMAN_FIFO_FOLLOWER')
@@ -134,6 +150,7 @@ def probe(base, source):
                 print((home / ('first.log' if restart else 'restart.log')).read_text()[-15000:], file=sys.stderr)
                 raise
         if restart:
+            assert proc.returncode == (1 if sys.platform == 'win32' else -9), proc.returncode
             pids = [receipt['daemon_pid']]
             epochs = [desc['authority_epoch']]
             async def recovered(desc):

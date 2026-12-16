@@ -1472,7 +1472,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # Programs in a PTY can block waiting for replies to device-status / window-size /
         # cursor-position / DEC private-mode queries. Answer the bounded set and strip the
         # queries from captured output. POSIX only: Windows ConPTY is a real console host that
-        # answers itself (and pywinpty yields str chunks, not bytes).
+        # answers itself.
         responder = None
         if not _IS_WINDOWS:
             from tools.pty_query_responder import PtyQueryResponder
@@ -1484,12 +1484,44 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # but leave the killed session's output as the kill reported it.
             self._ingest_output(session, text, unless_exited=True)
 
+        # pywinpty relays console output over a socket. The child may exit
+        # while the relay is blocked, leaving a final recv waiting forever.
+        # Drain queued output before reaping, even if the child already exited.
+        import select
+        import socket
+
+        relay = getattr(pty, "fileobj", None) if _IS_WINDOWS else None
+        draining = False
+        drained = 0
         try:
-            while pty.isalive():
+            while True:
                 try:
-                    chunk = pty.read(4096)
+                    if isinstance(relay, socket.socket):
+                        if not draining and not pty.isalive():
+                            draining = True
+                            deadline = time.monotonic() + _READER_FINAL_DRAIN_WAIT_SECONDS
+                        if draining and (drained >= _FINAL_DRAIN_MAX_CHARS or time.monotonic() >= deadline):
+                            break
+                        timeout = min(0.2, max(0, deadline - time.monotonic())) if draining else 0.2
+                        if not select.select([relay], [], [], timeout)[0]:
+                            if draining:
+                                break
+                            continue
+                        # PtyProcess.read retries recv(1) on partial UTF-8, even
+                        # after EOF. Let the incremental decoder below handle it.
+                        size = min(4096, _FINAL_DRAIN_MAX_CHARS - drained) if draining else 4096
+                        chunk = relay.recv(size)
+                        if not chunk:
+                            break
+                        if chunk == b"0011Ignore":  # pywinpty empty read
+                            continue
+                        if draining:
+                            drained += len(chunk)
+                    elif not pty.isalive():
+                        break
+                    else:
+                        chunk = pty.read(4096)
                     if chunk:
-                        # ptyprocess returns bytes; pywinpty returns str
                         if responder is not None and isinstance(chunk, bytes):
                             chunk, replies = responder.process(chunk)
                             if replies:
@@ -1620,8 +1652,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # the slave side is gone. A descendant that setsid()s past the kill
             # keeps it open, so close() here would block forever (under _lock on
             # the prune path). The reader closes the PTY itself via
-            # _finish_reader once its read ends. pywinpty reads don't block, so
-            # Windows closes here as before.
+            # _finish_reader once its read ends. pywinpty uses a separate
+            # socket relay, so Windows can close here.
             reader = session._reader_thread
             if (not _IS_WINDOWS and reader is not None and reader.is_alive()
                     and reader is not threading.current_thread()):
@@ -1631,6 +1663,16 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # ignores SIGKILL, which we don't want to surface on the finish path.
             with suppress(Exception):
                 session._pty.close()
+            if _IS_WINDOWS:
+                # pywinpty.isalive() sets closed on exit, so close() can skip
+                # both sockets while the session remains in finished history.
+                import socket
+
+                for attr in ("fileobj", "_server"):
+                    sock = getattr(session._pty, attr, None)
+                    if isinstance(sock, socket.socket):
+                        with suppress(OSError):
+                            sock.close()
 
     # ----- Query Methods -----
 
@@ -2341,8 +2383,16 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         """Close a running process's stdin / send EOF without killing the process."""
         session = self.get(session_id)
         msg = "EOF sent" if session is not None and session._pty else "stdin closed"
+        # pywinpty.sendeof() sends Ctrl-D, which a Windows console reads as
+        # data. Native line-oriented console readers use Ctrl-Z followed by Enter.
+        def send_eof(pty):
+            if _IS_WINDOWS:
+                pty.write("\x1a\r\n")
+            else:
+                pty.sendeof()
+
         return self._stdin_op(
-            session_id, lambda pty: pty.sendeof(), lambda stdin: stdin.close(), {"status": "ok", "message": msg})
+            session_id, send_eof, lambda stdin: stdin.close(), {"status": "ok", "message": msg})
 
     def count_running(self) -> int:
         """O(1) running count for status-bar polling; dict ``len()`` is atomic, no lock."""
