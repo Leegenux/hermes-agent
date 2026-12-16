@@ -436,6 +436,51 @@ def test_reader_loop_still_replaces_genuinely_invalid_bytes(registry, monkeypatc
     assert session.output_buffer == "ok\ufffddone\n"
 
 
+@pytest.mark.platforms("windows")
+def test_pty_reader_finishes_incomplete_utf8_with_relay_still_open(registry, monkeypatch):
+    import socket
+    from winpty import PtyProcess
+
+    session = _make_session(sid="proc_pty_partial")
+    pty = session._pty = object.__new__(PtyProcess)
+    pty.pty = MagicMock()
+    pty.pty.isalive.return_value = False
+    pty.pty.get_exitstatus.return_value = 0
+    pty.closed = False
+    pty.fileobj, writer = socket.socketpair()
+    pty._server = socket.socket()
+    monkeypatch.setattr(registry, "_move_to_finished", registry._release_finished_handles)
+    with writer, pty.fileobj, pty._server:
+        writer.sendall(b"last\xc3")
+        thread = threading.Thread(target=registry._pty_reader_loop, args=(session,), daemon=True)
+        thread.start()
+        thread.join(3)
+        if thread.is_alive():
+            writer.sendall(b"\xa9")  # unblock a broken reader before failing
+            thread.join(2)
+            pytest.fail("PTY reader blocked waiting for a UTF-8 continuation byte")
+        assert session.exited and session.output_buffer == "last\ufffd"
+        assert pty.fileobj.fileno() == pty._server.fileno() == -1
+
+
+@pytest.mark.platforms("windows")
+def test_pty_reader_drains_tail_but_stops_for_a_chatty_descendant(registry, monkeypatch):
+    """A descendant holding the terminal open must not hide the direct child's exit."""
+    import socket
+
+    monkeypatch.setattr("tools.process_registry._FINAL_DRAIN_MAX_CHARS", 4)
+    monkeypatch.setattr(registry, "_move_to_finished", lambda session: None)
+    session = _make_session(sid="proc_pty_tail")
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        writer.sendall(b"tailmore")
+        session._pty = MagicMock(fileobj=reader, exitstatus=0)
+        session._pty.isalive.return_value = False
+        registry._pty_reader_loop(session)
+        assert session.exited and session.exit_code == 0
+        assert session.output_buffer == "tail"
+
+
 def test_pty_reader_loop_reassembles_multibyte_char_split_across_chunks(registry, monkeypatch):
     """The PTY reader gets the same incremental-decode treatment."""
 
@@ -631,7 +676,8 @@ class TestStdinHelpers:
         lockout (#17959). For interactive stdin → PTY mode is now the only
         supported path.
         """
-        command = f'{shlex.quote(sys.executable)} -c "import sys; print(sys.stdin.read().strip())"'
+        script = "import sys; print('READY'); print('RECEIVED', sys.stdin.read().strip())"
+        command = f'{shlex.quote(sys.executable)} -u -c "{script}"'
         session = registry.spawn_local(
             command,
             cwd=str(tmp_path),
@@ -641,7 +687,7 @@ class TestStdinHelpers:
         try:
             # Wait for the PTY child to be up rather than sleeping blindly.
             assert _wait_until(
-                lambda: registry.poll(session.id)["status"] == "running",
+                lambda: "READY" in registry.poll(session.id).get("output_preview", ""),
                 timeout=5.0,
                 interval=0.02,
             ), "PTY session never reached running"
@@ -653,11 +699,14 @@ class TestStdinHelpers:
                 poll = registry.poll(session.id)
                 if poll["status"] == "exited":
                     assert poll["exit_code"] == 0
-                    assert "hello" in poll["output_preview"]
+                    assert "RECEIVED hello" in poll["output_preview"]
+                    if sys.platform == "win32" and hasattr(session._pty, "fileobj"):
+                        session._reader_thread.join(3)
+                        assert session._pty.fileobj.fileno() == session._pty._server.fileno() == -1
                     return
                 time.sleep(0.02)
 
-            pytest.fail("process did not exit after stdin was closed")
+            pytest.fail(f"process did not exit after stdin was closed: {poll.get('output_preview')!r}")
         finally:
             registry.kill_process(session.id)
 
@@ -872,7 +921,7 @@ class TestFinishedHandleRelease:
 # =========================================================================
 
 class TestSpawnEnvSanitization:
-    def test_spawn_local_strips_blocked_vars_from_background_env(self, registry):
+    def test_spawn_local_strips_blocked_vars_from_background_env(self, registry, tmp_path):
         captured = {}
 
         def fake_popen(cmd, **kwargs):
@@ -889,6 +938,7 @@ class TestSpawnEnvSanitization:
         with patch.dict(os.environ, {
             "PATH": "/usr/bin:/bin",
             "HOME": "/home/user",
+            "USERPROFILE": str(tmp_path),
             "USER": "tester",
             "TELEGRAM_BOT_TOKEN": "bot-secret",
             "FIRECRAWL_API_KEY": "fc-secret",
@@ -1054,7 +1104,7 @@ class TestSpawnRewriteCompoundBackground:
         fake_thread.daemon = False
 
         with patch("tools.process_registry._find_shell", return_value="/bin/bash"), \
-             patch.dict("sys.modules", {"ptyprocess": mock_pty_module}), \
+             patch.dict("sys.modules", {"winpty" if os.name == "nt" else "ptyprocess": mock_pty_module}), \
              patch("threading.Thread", return_value=fake_thread), \
              patch.object(registry, "_write_checkpoint"):
             session = registry.spawn_local(
@@ -1188,7 +1238,7 @@ class TestKillProcess:
         assert result["status"] == "already_exited"
 
 
-    def test_kill_detached_session_uses_host_pid(self, registry):
+    def test_kill_detached_session_uses_host_pid(self, registry, monkeypatch):
         s = _make_session(sid="proc_detached", command="sleep 999")
         s.pid = 424242
         s.detached = True
@@ -1199,6 +1249,15 @@ class TestKillProcess:
         # fake terminate must actually kill, or the live fake reads as a
         # survivor and the kill correctly reports incomplete.
         kill_state = {"alive": True}
+
+        if sys.platform == "win32":
+            def fake_taskkill(argv, **kwargs):
+                assert argv == ["taskkill", "/PID", "424242", "/T", "/F"]
+                terminate_calls.append(("terminate", int(argv[2])))
+                kill_state["alive"] = False
+                return subprocess.CompletedProcess(argv, 0)
+
+            monkeypatch.setattr(subprocess, "run", fake_taskkill)
 
         class FakeProcess:
             def __init__(self, pid):
@@ -1474,6 +1533,8 @@ class TestTerminateHostPidPosix:
         from tools import process_registry as pr
         import psutil
 
+        monkeypatch.setattr(pr, "_IS_WINDOWS", False)
+
         terminate_order = []
 
         class _FakeChild:
@@ -1550,6 +1611,8 @@ class TestTerminateHostPidPosix:
     def test_posix_oserror_falls_back_to_os_kill(self, monkeypatch):
         from tools import process_registry as pr
         import psutil
+
+        monkeypatch.setattr(pr, "_IS_WINDOWS", False)
 
         def boom(pid):
             raise PermissionError("can't read /proc")
