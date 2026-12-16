@@ -339,6 +339,7 @@ gateway:
   restart:
     in_progress: "⏳ 게이트웨이 재시작이 이미 진행 중입니다..."
     restarting: "♻ 게이트웨이를 재시작 중입니다. 60초 이내에 알림이 오지 않으면 콘솔에서 `hermes gateway restart`로 재시작하세요."
+    blocked: "⚠️ Not restarting: work is still running. Send `/restart force` to restart anyway — in-flight work is interrupted."
   resume:
     db_unavailable: "세션 데이터베이스를 사용할 수 없습니다."
     parse_error: "⚠️ Could not parse `/resume` arguments: {error}. Use quotes around titles with spaces, for example: `/resume \"Project A Plan\"`."
@@ -3561,6 +3562,7 @@ display:
     skill_action: "스킬 {action}"
     label_updated: "{label} 업데이트됨"
     skill_result: "스킬 '{name}' {verb}{path}"
+    skill_size: "스킬 '{name}'이(가) {chars}자입니다. 세부 내용은 references/로 옮기세요"
     skill_verb:
       created: "생성됨"
       rewritten: "다시 작성됨"
