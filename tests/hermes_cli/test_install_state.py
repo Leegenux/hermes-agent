@@ -197,10 +197,11 @@ def test_a_gateway_started_by_a_scheduled_task_or_the_startup_fallback_names_its
     monkeypatch.setattr(gateway_windows, "_legacy_startup_entry_path", lambda: startup.with_suffix(".cmd"))
     gateway_windows._install_startup_entry(launcher(by_startup))
     task_launcher = launcher(by_task).with_suffix(".vbs")
+    monkeypatch.setattr(known_dirs, "system_gateway_service_definition_globs", lambda: ())
     monkeypatch.setattr(known_dirs, "gateway_service_definition_globs", lambda: (str(startup.parent / "Hermes_Gateway*"),))
     monkeypatch.setattr(gateway_windows, "registered_task_launchers", lambda: [str(task_launcher)], raising=False)
 
-    assert {by_task, by_startup} <= set(install_state._service_homes())
+    assert {by_task, by_startup} == set(install_state._service_homes())
 
 
 @pytest.mark.platforms("posix")
