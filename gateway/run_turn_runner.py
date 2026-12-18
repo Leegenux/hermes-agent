@@ -30,6 +30,7 @@ from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import _AUDIO_EXTS, BasePlatformAdapter
 from gateway.platforms.base_exec_approval import (
     approval_kind_scope, card_reason_with_why, ea_default_reason_text, with_approval_kind)
+from gateway.platforms.helpers import clear_turn_typing_pause, pause_turn_typing
 from gateway.run_resume_evidence import ResumeEvidence, resume_evidence_history
 from gateway.turn_context import TurnAbandoned, TurnContext, turn_abandoned
 from hermes_cli.config import cfg_get
@@ -887,8 +888,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         self._close_native_stream_boundary("Clarify", t("gateway.clarify.native_stream_placeholder"), reopen=True)
         # Pause typing: a "thinking..." status must not obscure the prompt or block an "Other" reply
         # on platforms that disable input while typing (Slack Assistant).
+        paused_adapter = ctx._status_adapter
+        scoped = (getattr(paused_adapter, 'platform', None) == Platform.TELEGRAM
+                  and isinstance(paused_adapter, BasePlatformAdapter))
         with suppress(Exception):
-            ctx._status_adapter.pause_typing_for_chat(ctx._status_chat_id)
+            pause_turn_typing(paused_adapter, ctx._status_chat_id, ctx._status_thread_metadata)
         # Ordering barrier: flush buffered assistant prose BEFORE the poll, which goes out on a
         # separate agent-thread-blocking path and would otherwise render ABOVE its own explanation.
         # Best-effort + short timeout so the agent thread never hangs if the consumer isn't running.
@@ -906,9 +910,13 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # have posted with a late ack. Only a definitive failure tears down the registration;
         # ambiguous falls through to the bounded wait so a late reply resolves. A definitive
         # failure — immediate or late — retries once as plain text before giving up.
-        response, answered = _clarify_send_then_wait(
-            fut, clarify_id=clarify_id, session_key=session_key, clarify_mod=clarify_mod,
-            fallback=_text_fallback)
+        try:
+            response, answered = _clarify_send_then_wait(
+                fut, clarify_id=clarify_id, session_key=session_key, clarify_mod=clarify_mod,
+                fallback=_text_fallback)
+        finally:
+            if scoped:
+                clear_turn_typing_pause(paused_adapter, ctx._status_chat_id, ctx._status_thread_metadata)
         if self._approval_owner is not None:
             authority, session_id, generation = self._approval_owner
             authority.sessions[session_id].controls.snapshot(session_id, generation)
@@ -935,7 +943,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 except Exception:
                     logger.debug("request_reopen_seed after clarify answer failed", exc_info=True)
             try:
-                ctx._status_adapter.resume_typing_for_chat(ctx._status_chat_id)
+                if not scoped:
+                    ctx._status_adapter.resume_typing_for_chat(ctx._status_chat_id)
             except Exception:
                 logger.debug("resume_typing_for_chat after clarify answer failed", exc_info=True)
         return response, answered
@@ -964,7 +973,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # /approve while "is thinking..." shows. Pausing stops _keep_typing re-setting it; resumed
         # in approve/deny.
         if not background:
-            adapter.pause_typing_for_chat(ctx._status_chat_id)
+            if (getattr(adapter, 'platform', None) == Platform.TELEGRAM and isinstance(adapter, BasePlatformAdapter)
+                    and approval_data.get('request_id') and ctx.session_key):
+                from gateway.run_turn_runner_approval_settle import pause_until_settled
+                pause_until_settled(adapter, ctx, approval_data['request_id'])
+            else:
+                adapter.pause_typing_for_chat(ctx._status_chat_id)
             self._close_native_stream_boundary("Approval")
         # Redact credentials before display: the raw command string can carry secrets. Both the button and plain-text paths use this value.
         cmd = _redact_approval_command(approval_data.get("command", ""))

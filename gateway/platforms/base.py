@@ -431,7 +431,7 @@ from gateway.platform_registry import registered_trait as _registered_trait
 from gateway.platforms.helpers import (
     append_text as _append_text, consume_detached_handler_exception as _consume_detached_handler_exception, defer_turn_cleanup,
     fence_state_after, reply_file_off, try_reply_file, typing_metadata_for_turn, sender_may_see_activity, typing_pause_key,
-    typing_refresh_wanted, hash_for_log)
+    typing_refresh_wanted, hash_for_log, pause_turn_typing, clear_turn_typing_pause, start_refresh_task)
 from gateway.platforms.base_post_delivery import run_post_delivery_callback, turn_run_generation
 from gateway.platforms.base_delivery_ledger import (
     finalize_final_obligation, ledger_attempted, ledger_bracket, record_final_obligation, send_ledgered_final)
@@ -3172,7 +3172,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         finally:
             # A send_typing after an outer stop_typing() may have recreated the platform loop.
             await self._stop_typing_quietly(chat_id, metadata)
-            self._typing_paused.difference_update((chat_id, typing_pause_key(chat_id, metadata)))
+            clear_turn_typing_pause(self, chat_id, metadata)
             # getattr-guard: tests build adapters via object.__new__ without _status_text.
             getattr(self, "_status_text", {}).pop(str(chat_id), None)
 
@@ -3181,7 +3181,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         timeout: float = 0.5, stop_attempts: int = 2, event: Optional[MessageEvent] = None) -> None:
         """Stop the refresh task and platform typing state as one operation; a sender ``event`` may not
         see activity got no typing, so no platform stop goes out to it either (#149024)."""
-        self._typing_paused.add(chat_id)
+        pause_turn_typing(self, chat_id, metadata)
         try:
             if typing_task is not None and not typing_task.done():
                 typing_task.cancel()
@@ -3193,7 +3193,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                     await asyncio.sleep(0)
                 await self._stop_typing_quietly(chat_id, metadata)
         finally:
-            self._typing_paused.difference_update((chat_id, typing_pause_key(chat_id, metadata)))
+            clear_turn_typing_pause(self, chat_id, metadata)
 
     async def _stop_typing_quietly(self, chat_id: str, metadata=None) -> None:
         """Best-effort platform stop_typing; adapter errors are swallowed."""
@@ -4138,7 +4138,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         kwargs: dict[str, Any] = {"metadata": metadata}
         if self._accepts_kwarg(self._keep_typing, "stop_event", var_kw=False, unknown=True):
             kwargs["stop_event"] = interrupt_event
-        return asyncio.create_task(self._keep_typing(event.source.chat_id, **kwargs))
+        return start_refresh_task(self, event, interrupt_event, kwargs)
 
     async def _extract_response_content(self, response: str, event: MessageEvent, session_key: str,
                                         *, is_ephemeral_response: bool, cleanup=None) -> _ExtractedResponse:
@@ -4283,7 +4283,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 # Suspend the typing refresh before sending: a stalled acknowledgement must not keep typing alive.
                 if text_content or extracted.images or extracted.media_files or extracted.local_files \
                         or _tts_paths or _tts_caption_delivered:
-                    self.pause_typing_for_chat(event.source.chat_id)
+                    pause_turn_typing(self, event.source.chat_id, _typing_metadata)
                 if text_content and not _tts_caption_delivered and not voice_only:
                     await self._send_final_text(
                         event, session_key, text_content, _final_thread_metadata,

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from typing import Any, Callable, Optional
 
 from agent.i18n import t
@@ -22,6 +23,32 @@ from gateway.platforms.base_exec_approval import (
     format_approval_timed_out_notice, with_approval_kind)
 
 logger = logging.getLogger(__name__)
+
+_typing_lock = threading.Lock()
+
+
+def pause_until_settled(adapter, ctx, request_id):
+    """Observe each pending approval without replacing its timeout-notice callback."""
+    from approval.gate import observe_gateway_settle
+    from gateway.platforms.helpers import clear_turn_typing_pause, pause_turn_typing, typing_pause_key
+
+    chat, metadata = ctx._status_chat_id, ctx._status_thread_metadata
+    key = typing_pause_key(chat, metadata)
+    owner = object()
+    with _typing_lock:
+        pending = adapter.__dict__.setdefault('_typing_approval_waits', {})
+        pending.setdefault(key, set()).add(owner)
+        pause_turn_typing(adapter, chat, metadata)
+
+    def resume(_reason):
+        with _typing_lock:
+            pending[key].discard(owner)
+            if not pending[key]:
+                del pending[key]
+                clear_turn_typing_pause(adapter, chat, metadata)
+
+    if not observe_gateway_settle(ctx.session_key, request_id, resume):
+        resume('already settled')
 
 
 def register_timeout_notice(

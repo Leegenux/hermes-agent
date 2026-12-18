@@ -20,10 +20,36 @@ _WINDOWS = ((5.0, 20), (30.0, 40))  # (seconds, max calls) per peer
 _LONGEST = max(seconds for seconds, _ in _WINDOWS)
 
 
+def peer_state(adapter: Any, name: str) -> dict:
+    """Adapters in the same gateway profile share limits even if the new bot sends first."""
+    local = adapter.__dict__.setdefault(name, {})
+    runner = getattr(adapter, 'gateway_runner', None)
+    if not hasattr(runner, '__dict__'):
+        return local
+    profiles = runner.__dict__.setdefault('_telegram_peer_limits', {})
+    state = profiles.setdefault((getattr(adapter, '_owner_profile', None), name), local)
+    adapter.__dict__[name] = state
+    return state
+
+
+def transfer_ai_actions(retired: Any, live: Any, chat_id: Any) -> None:
+    """Carry outstanding reservations across a same-profile handoff, once per peer."""
+    key = str(normalize_telegram_chat_id(chat_id))
+    old = retired.__dict__.get('_telegram_ai_action_calls', {})
+    calls = peer_state(live, '_telegram_ai_action_calls')
+    if old is calls:
+        return
+    previous = old.pop(key, None)
+    if previous:
+        # Both histories use the gateway loop's monotonic clock. Only the most
+        # recent 40 calls can influence either sliding window.
+        calls[key] = deque(sorted([*previous, *calls.get(key, ())])[-max(n for _, n in _WINDOWS):])
+
+
 def claim_ai_action(adapter: Any, chat_id: Any) -> float:
     """Reserve one draft/typing request for ``chat_id``: ``0.0`` when claimed, else the seconds
     until a slot frees (nothing is reserved then)."""
-    calls_by_chat: dict[str, deque] = adapter.__dict__.setdefault("_telegram_ai_action_calls", {})
+    calls_by_chat: dict[str, deque] = peer_state(adapter, '_telegram_ai_action_calls')
     key = str(normalize_telegram_chat_id(chat_id))
     now = asyncio.get_running_loop().time()
     calls = calls_by_chat.setdefault(key, deque())

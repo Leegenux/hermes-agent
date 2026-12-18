@@ -355,6 +355,66 @@ def typing_pause_key(chat_id: Any, metadata: Optional[dict]) -> tuple:
     return chat_id, (metadata or {}).get("thread_id")
 
 
+def _topic_typing(adapter, chat_id, metadata) -> bool:
+    from gateway.config import Platform
+    # General (no thread id) is still one lane alongside forum topics. Keep
+    # the legacy chat key for ordinary private chats and other platforms.
+    return (getattr(adapter, 'platform', None) == Platform.TELEGRAM
+            and isinstance(getattr(adapter, '_typing_paused', None), set)
+            and (str(chat_id).startswith('-') or (metadata or {}).get('thread_id') is not None))
+
+
+def pause_turn_typing(adapter, chat_id, metadata) -> None:
+    if _topic_typing(adapter, chat_id, metadata):
+        adapter._typing_paused.add(typing_pause_key(chat_id, metadata))
+    else:
+        adapter.pause_typing_for_chat(chat_id)
+
+
+def clear_turn_typing_pause(adapter, chat_id, metadata) -> None:
+    adapter._typing_paused.discard(typing_pause_key(chat_id, metadata))
+    if not _topic_typing(adapter, chat_id, metadata):
+        adapter._typing_paused.discard(chat_id)
+
+
+async def resume_queued_typing(adapter, chat_id, metadata) -> None:
+    from gateway.config import Platform
+    if getattr(adapter, 'platform', None) == Platform.TELEGRAM and isinstance(getattr(adapter, '_typing_paused', None), set):
+        clear_turn_typing_pause(adapter, chat_id, metadata)
+    await restore_progress_typing(adapter, chat_id, metadata)
+
+
+async def restore_progress_typing(adapter, chat_id, metadata) -> None:
+    """Use Telegram's tracked, coalesced re-arm so a slow action cannot stall progress."""
+    from gateway.config import Platform
+    if getattr(adapter, 'platform', None) == Platform.TELEGRAM and callable(getattr(type(adapter), '_retrigger_typing', None)):
+        await adapter._retrigger_typing(chat_id, metadata)
+    else:
+        await adapter.send_typing(chat_id, metadata=metadata)
+
+
+def start_refresh_task(adapter, event, guard, kwargs):
+    from gateway.config import Platform
+    task = asyncio.create_task(adapter._keep_typing(event.source.chat_id, **kwargs))
+    if getattr(adapter, 'platform', None) == Platform.TELEGRAM:
+        guard._telegram_refresh = task, event, kwargs['metadata']
+    return task
+
+
+async def run_with_refresh(adapter, guard, followup):
+    """Only replace an admitted refresh that exited during an in-band interrupt."""
+    previous = getattr(guard, '_telegram_refresh', None)
+    replacement = None
+    try:
+        if isinstance(previous, tuple) and previous[0].done() and not guard.is_set():
+            _, event, metadata = previous
+            replacement = adapter._start_typing_refresh(event, guard, metadata)
+        return await followup
+    finally:
+        if replacement is not None:
+            await adapter._stop_typing_refresh(event.source.chat_id, replacement, metadata=metadata, event=event)
+
+
 # Inline markdown-stripping rules, applied in order: bold, italic, bold/italic
 # underscore, code fence markers, inline code, headings. Links and the newline
 # squeeze run after these, in that order (see ``strip_markdown``).

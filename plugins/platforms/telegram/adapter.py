@@ -228,7 +228,9 @@ from plugins.platforms.telegram.telegram_flood_cooldown import TelegramFloodCool
 from plugins.platforms.telegram.telegram_send_errors import LOST, classify_send_exception, explain_username_chat_not_found, is_entity_parse_error, maybe_delivered_result as _maybe_delivered_result, send_error_kind, FLOOD, UNSENT, rich_failure_result
 from plugins.platforms.telegram.telegram_split import (
     REPLY_FILE_MAX_BYTES, reply_message_count, send_reply_document, split_reply_anchor)
-from plugins.platforms.telegram.telegram_typing_gate import claim_ai_action, forget_typing_waiter, record_typing_cooldown, typing_may_fire
+from plugins.platforms.telegram.telegram_draft_budget import transfer_ai_actions
+from plugins.platforms.telegram.telegram_typing_gate import (
+    claim_ai_action, record_typing_cooldown, stop_topic_typing, typing_blocked, typing_may_fire)
 from plugins.platforms.telegram.telegram_voice_mention import admit_media, cache_inbound_voice
 from plugins.platforms.telegram.telegram_group_observe import apply_group_observe_attribution, observed_media_note
 from plugins.platforms.telegram.telegram_picker_labels import model_button_labels
@@ -521,7 +523,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # Post-send typing re-arm: scheduled, deduped and rate-limited per chat. Awaiting a
         # sendChatAction round-trip on the send path shares the loop with the getUpdates long-polls,
         # and under concurrent streaming it starved them until they rotted into CLOSE-WAIT (#111727).
-        self._telegram_typing_retrigger_tasks: dict[str, asyncio.Task] = {}
+        self._telegram_typing_retrigger_tasks: dict[str, tuple[asyncio.Task, Optional[str]]] = {}
         self._telegram_typing_retrigger_at: dict[str, float] = {}
         # Telegram's bubble lasts ~5s and _keep_typing already refreshes every 2s, so the re-arm only
         # has to cover the gap left by a landed message. 0 restores a call per intermediate send.
@@ -3339,16 +3341,16 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         Scheduled, never awaited: ``sendChatAction`` is a fire-and-forget UI hint, and awaiting its TLS
         round-trip on the send path after *every* streamed chunk pinned the event loop the ``getUpdates``
         long-polls live on until they rotted into CLOSE-WAIT while the adapter still reported connected
-        (#111727). ``_keep_typing`` already refreshes every 2s, so one in-flight re-arm per chat, at most
+        (#111727). ``_keep_typing`` already refreshes periodically, so one in-flight re-arm per chat, at most
         one per ``typing_retrigger_min_interval_seconds``, covers the gap a landed message leaves."""
         final = any((metadata or {}).get(k) for k in ("notify", "job_id"))
         if final or not getattr(getattr(self, "config", None), "typing_indicator", True):
             return
-        tasks: dict[str, asyncio.Task] = self.__dict__.setdefault("_telegram_typing_retrigger_tasks", {})
+        tasks = self.__dict__.setdefault("_telegram_typing_retrigger_tasks", {})
         sent_at: dict[str, float] = self.__dict__.setdefault("_telegram_typing_retrigger_at", {})
         key = str(chat_id)
         in_flight = tasks.get(key)
-        if in_flight is not None and not in_flight.done():
+        if in_flight is not None and not in_flight[0].done():
             return
         loop = asyncio.get_running_loop()
         now = loop.time()
@@ -3363,8 +3365,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 await self.send_typing(chat_id, metadata=metadata)
 
         task = loop.create_task(_quiet())
-        tasks[key] = task
-        task.add_done_callback(lambda done: tasks.get(key) is done and tasks.pop(key, None))
+        entry = tasks[key] = (task, self._metadata_thread_id(metadata))
+        task.add_done_callback(lambda done: tasks.get(key) is entry and tasks.pop(key, None))
         # Shutdown cancels _background_tasks, so a detached re-arm cannot outlive the adapter.
         tracked = getattr(self, "_background_tasks", None)
         if isinstance(tracked, set):
@@ -5136,7 +5138,11 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         await super()._keep_typing(chat_id, interval=interval, metadata=metadata, stop_event=stop_event)
 
     async def stop_typing(self, chat_id: str, metadata=None) -> None:
-        forget_typing_waiter(self, chat_id, metadata)
+        stop_topic_typing(self, chat_id, metadata)
+        if not self._bot:
+            live = self._replacement_telegram_adapter()
+            if live is not None:
+                stop_topic_typing(live, chat_id, metadata)
 
     async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
         """Send typing indicator.
@@ -5145,7 +5151,14 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         progress, proxy and follow-up paths call this directly, not through ``_keep_typing`` (#40885)."""
         if not getattr(getattr(self, "config", None), "typing_indicator", True):
             return
-        if not self._bot or not typing_may_fire(self, chat_id, metadata):
+        if not self._bot:
+            live = self._replacement_telegram_adapter()
+            if live is not None:
+                transfer_ai_actions(self, live, chat_id)
+                if not typing_blocked(self, chat_id, metadata):
+                    await live.send_typing(chat_id, metadata=metadata)
+            return
+        if not typing_may_fire(self, chat_id, metadata):
             return
         _is_dm_topic: bool = False
         message_thread_id: Optional[int] = None
