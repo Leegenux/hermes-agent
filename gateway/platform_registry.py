@@ -618,6 +618,16 @@ class PlatformRegistry:
         entry = self.get(name)
         return entry is not None and entry.ensure_deps_fn is not None and not self._deps_present(entry)
 
+    def check_deps(self, name: str) -> Optional[bool]:
+        """Passive dependency probe for latency-sensitive startup paths."""
+        entry = self.get(name)
+        if entry is None:
+            return None
+        resolved = _OFF_LOOP_DEPS_RESULT.get()
+        if resolved is not None:
+            return resolved
+        return self._deps_present(entry)
+
     def ensure_deps(self, name: str) -> Optional[bool]:
         """Passive probe, then the ACTIVE installer when deps are missing; None when *name* has no
         entry. Blocking (``ensure_deps_fn`` may run a pm install for minutes): the gateway calls it

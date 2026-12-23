@@ -1241,18 +1241,26 @@ class GatewayStartupMixin:
             if discarded:
                 logger.info("Discarded %d orphan active-turn marker(s) after clean shutdown", discarded)
         else:
+            self._deferred_unclean_recovery = True
+            logger.info("Deferring unclean-session recovery until Gateway is serving")
+
+    async def _run_deferred_unclean_recovery(self) -> None:
+        """Finish crash-left session recovery after the Gateway has become available."""
+        try:
             resumed, ledgered = await self._recover_unclean_sessions()
+            with _log_suppressed(logging.WARNING, "Deferred stuck-loop detection failed: %s"):
+                stuck = self._suspend_stuck_loop_sessions()
             if resumed + ledgered:
                 logger.info(
-                    "Recovered %d interrupted turn(s) from previous run (%d to resume, %d reply(ies) "
-                    "owed delivery)", resumed + ledgered, resumed, ledgered,
+                    "Recovered %d interrupted turn(s) after readiness (%d to resume, %d reply(ies) owed delivery)",
+                    resumed + ledgered, resumed, ledgered,
                 )
-        # Stuck-loop detection: a session active across 3+ consecutive restarts is auto-suspended.
-        with _log_suppressed(logging.DEBUG, "Stuck-loop detection failed: %s"):
-            # Auto-suspend it so the user gets a clean slate on the next message. See #7536.
-            stuck = self._suspend_stuck_loop_sessions()
             if stuck:
-                logger.warning("Auto-suspended %d stuck-loop session(s)", stuck)
+                logger.warning("Auto-suspended %d stuck-loop session(s) after readiness", stuck)
+            if resumed:
+                self._schedule_resume_pending_sessions()
+        except Exception:
+            logger.warning("Deferred unclean-session recovery failed", exc_info=True)
 
     async def _start_prefilter_platforms(self) -> tuple[bool, int, list, list]:
         """Create + wire an adapter per enabled platform (no connects). Returns
@@ -1282,7 +1290,8 @@ class GatewayStartupMixin:
                 continue
             enabled_platform_count += 1
             build_print = await asyncio.to_thread(self._primary_build_print, platform, platform_config)
-            adapter = await self._prepare_primary_adapter(platform, platform_config, build_print, defer_install=True)
+            adapter = await self._prepare_primary_adapter(
+                platform, platform_config, build_print, defer_install=True, passive=True)
             if adapter:
                 _pending_connects.append((platform, platform_config, adapter))
         return False, enabled_platform_count, _multiplex_skipped_platforms, _pending_connects
@@ -1774,6 +1783,9 @@ class GatewayStartupMixin:
         self._update_runtime_status(self._serving_state())
         await self._start_finish_wiring(connected_count)
         self._start_spawn_background_watchers()
+        if getattr(self, "_deferred_unclean_recovery", False):
+            self._retain_background_task(asyncio.create_task(
+                self._run_deferred_unclean_recovery(), name="deferred-unclean-session-recovery"))
         from hermes_cli.observability.shared_metrics_startup import record_process_ready
         record_process_ready("gateway_boot", background=True)
         logger.info("Press Ctrl+C to stop")

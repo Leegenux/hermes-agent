@@ -1878,6 +1878,18 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             adapter.gateway_runner = self
         return adapter
 
+    async def _create_adapter_off_loop_deps(
+        self, platform: Platform, config: Any, *, passive: bool = False,
+        deps_ok: Optional[bool] = None,
+    ) -> Optional[BasePlatformAdapter]:
+        """Create an adapter after probing dependencies off the event loop."""
+        from gateway.platform_registry import platform_registry
+        if deps_ok is None:
+            checker = platform_registry.check_deps if passive else platform_registry.ensure_deps
+            deps_ok = await self._run_in_executor_with_context(checker, platform.value)
+        with platform_registry.deps_resolved_off_loop(deps_ok):
+            return self._create_adapter(platform, config)
+
     def _instantiate_adapter(self, platform: Platform, config: Any) -> Optional[BasePlatformAdapter]:
         """Instantiate the adapter for a platform: plugin registry first, then built-ins."""
         from gateway.run import _instantiate_builtin_adapter

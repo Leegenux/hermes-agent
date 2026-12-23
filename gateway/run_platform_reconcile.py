@@ -693,7 +693,8 @@ class GatewayPlatformReconcileMixin:
         return platform_build_print(platform, platform_config, home, dotenv=self._primary_dotenv)
 
     async def _prepare_primary_adapter(self, platform, platform_config, build_print: BuildPrint, *,
-                                       defer_install: bool = False, deps_verdicts: Optional[dict] = None):
+                                       defer_install: bool = False, deps_verdicts: Optional[dict] = None,
+                                       passive: bool = False):
         """Create + wire one primary adapter (no connect): boot's per-platform step, shared with a
         mid-run start. Records the build print; a platform with no adapter is flagged unavailable and,
         when it can heal on its own, queued for the reconnect watcher. Returns the adapter or None.
@@ -729,9 +730,9 @@ class GatewayPlatformReconcileMixin:
             return None
         if deps_verdicts and platform in deps_verdicts:  # a deferred install's verdict, for this build only
             adapter = await self._create_adapter_off_loop_deps(  # ty: ignore[missing-attribute]
-                platform, platform_config, deps_verdicts)
+                platform, platform_config, passive=passive, deps_ok=deps_verdicts[platform])
         else:
-            adapter = await self._create_adapter_off_loop_deps(platform, platform_config)
+            adapter = await self._create_adapter_off_loop_deps(platform, platform_config, passive=passive)
         if adapter:
             prints[platform] = build_print.built()
             # Under multiplexing the default profile needs the same whole-handler runtime scope as a
