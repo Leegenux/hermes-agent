@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import time
 import logging
 import json
 from pathlib import Path
@@ -791,6 +792,29 @@ class SessionPersistenceMixin(SessionStoreHost):
             logger.warning("gateway.session: failed to load legacy sessions.json: %s", e, exc_info=True)
         return retired
 
+    def _routes_for_review(self, entries):
+        """Resolve each profile once. Keep original ordering and scalar semantics for other stores."""
+        if len(entries) < 32:
+            return entries
+        groups = {}
+        for key, entry in entries.items():
+            groups.setdefault(self._named_profile_for_key(key), []).append((key, entry))
+        review = set()
+        for group in groups.values():
+            store = self._persistence_for_key(group[0][0])
+            routing = getattr(store, "routing", None)
+            if not callable(getattr(type(routing), "routes_needing_review", None)):
+                review.update(key for key, _ in group)
+                continue
+            routes = []
+            for key, entry in group:
+                origin = entry.origin
+                local = origin and origin.platform.value == "local" and entry.session_key == key
+                chat = str(origin.chat_id) if local else None
+                routes.append((key, entry.session_id, chat))
+            review.update(routing.routes_needing_review(routes))
+        return review
+
     def _prune_stale_entries_dict(
         self, entries: dict[str, Any], held: dict[str, Any],
         *, defer_reopens: Optional[list[tuple[str, str]]] = None,
@@ -800,8 +824,16 @@ class SessionPersistenceMixin(SessionStoreHost):
             return [], 0
         stale_keys: list[str] = []
         recovered_keys = 0
+        started = time.perf_counter()
         try:
+            try:
+                review = self._routes_for_review(entries)
+            except Exception:
+                logger.warning("Route batch unavailable, checking individually", exc_info=True)
+                review = entries
             for key, entry in list(entries.items()):
+                if key not in review:
+                    continue
                 # Ask the store that owns the key, not the ambient handle, or a live
                 # secondary-profile session gets pruned on the root copy.
                 store = self._persistence_for_key(key)
@@ -819,6 +851,8 @@ class SessionPersistenceMixin(SessionStoreHost):
         except Exception as exc:
             logger.warning("gateway.session: stale-entry pruning skipped due to DB error: %s", exc, exc_info=True)
             return [], 0
+        logger.info("Route startup review: %d entries, %d individual checks, %.3fs",
+                    len(entries), len(review), time.perf_counter() - started)
         for key in stale_keys:
             entries.pop(key, None)
             held.pop(key, None)

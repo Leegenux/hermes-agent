@@ -445,6 +445,37 @@ class SQLiteRoutingRepository:
 
     # ── reads ───────────────────────────────────────────────────────────────
 
+    def routes_needing_review(self, routes):
+        """Filter out only proven no-ops. All repairs re-read through the usual authority path."""
+        from ..authority._local import binding_record
+        from ..conversation._store.local import POLICY_PREFIX
+        from persistence.core.errors import AuthorityRefusal
+
+        review = set()
+        with translated():
+            holder = self._store.holder()
+            holder.flush_for_read()
+            for start in range(0, len(routes), 256):
+                batch = routes[start:start + 256]
+                wanted = [(key, sid, POLICY_PREFIX + chat if chat is not None else None)
+                          for key, sid, chat in batch]
+                rows = holder._read_all(
+                    """SELECT j.value AS item, m.value AS receipt
+                       FROM json_each(?) j CROSS JOIN sessions s ON s.id=json_extract(j.value,'$[1]')
+                       LEFT JOIN state_meta m ON m.key=json_extract(j.value,'$[2]')
+                       WHERE s.end_reason IS NOT NULL""", (json.dumps(wanted),))
+                for row in rows:
+                    key, sid, _ = json.loads(row["item"])
+                    if row["receipt"] is not None:
+                        try:
+                            binding = binding_record(json.loads(row["receipt"]))
+                            if binding.route == key and str(binding.entry["session_id"]) == sid:
+                                continue
+                        except (AuthorityRefusal, KeyError, TypeError, ValueError):
+                            pass
+                    review.add(key)
+        return review
+
     def route_retired(self, session_key: str, entry_json: str) -> bool:
         with translated():
             holder = self._store.holder()

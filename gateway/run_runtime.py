@@ -752,7 +752,8 @@ async def recover_gateway_native_sessions(runner):
     results = {}
     for authority in authorities:
         with owner_scope(authority):
-            await recover_local_sessions_async(authority, schedule=True)
+            if authority not in getattr(runner, '_early_local_authorities', ()):
+                await recover_local_sessions_async(authority, schedule=True)
             await recover_webhook_finalizations(authority)
         results.update(await recover_profile_native_sessions(runner, authority))
     return results
@@ -776,6 +777,8 @@ def _native_recovery_bindings(runner, authority):
         if (store := authority_persistence(authority)) is None:
             raise StoreUnavailable(f'no storage handle for {authority.profile_id}')
         pending = store.admissions.pending_targets(statuses=frozenset({'queued', 'unknown'}))
+        if not pending:
+            return pending, []
         bindings = [(owner, origin, runner._adapter_for_source(origin))
                     for entry in runner.session_store.list_sessions() if entry.origin is not None
                     for owner in [authority.logical_owner(entry.session_id)] if owner in pending
@@ -829,12 +832,51 @@ def _start_detached_resumes(runner, authority):
                 schedule_unverified_checks(authority)
 
 
+def _publish_session_capabilities(descriptor):
+    descriptor.update(state='ready', capabilities=[
+        'session-authority-v1', 'durable-admission-v1', 'event-replay-v1'])
+
+
+async def open_desktop_during_connect(runner):
+    """Open the interactive listener after clean local recovery, independently of external adapters.
+
+    Profile ownership, local FIFO guards and mailbox recovery precede the listener. Keep the
+    process status, watchdog, cron, detached resumes and external inbound gate on the full barrier.
+    """
+    from gateway.run_common import startup_should_abort
+    from gateway.session_authorities import serving_authorities, owner_scope
+    from gateway.session_hosted_service import ensure_hosted_service
+    from gateway.session_local_startup import recover_local_sessions_async
+    from gateway.shutdown_flush import recover_gateway_pending
+
+    descriptor = getattr(runner, 'session_runtime_descriptor', None)
+    api = getattr(runner, 'session_api', None)
+    if (not isinstance(descriptor, dict) or descriptor.get('state') != 'starting'
+            or not descriptor.get('api_origin') or api is None or api.task.done()
+            or getattr(runner, '_deferred_unclean_recovery', False) or startup_should_abort(runner)):
+        return
+    authorities = tuple(serving_authorities(runner))
+    if not authorities:
+        return
+    recover_gateway_pending(runner)
+    runner._startup_spool_replayed = True
+    await ensure_hosted_service(runner)
+    for authority in authorities:
+        with owner_scope(authority):
+            await recover_local_sessions_async(authority, schedule=True)
+    if (startup_should_abort(runner) or api.task.done() or descriptor.get('state') != 'starting'
+            or tuple(serving_authorities(runner)) != authorities):
+        return
+    runner._early_local_authorities = authorities
+    _publish_session_capabilities(descriptor)
+    logger.info("Desktop session API ready before messaging platform connections")
+
+
 def publish_gateway_runtime_ready(runner):
     descriptor = runner.session_runtime_descriptor
     if runner.session_api.task.done() or not runner._running or runner._draining:
         raise RuntimeError('gateway stopped before session API readiness')
-    descriptor.update(state='ready', capabilities=[
-        'session-authority-v1', 'durable-admission-v1', 'event-replay-v1'])
+    _publish_session_capabilities(descriptor)
     from gateway.session_hosted_service import start_ready_hosted_services
     start_ready_hosted_services(runner)
     for authority in _authorities(runner):

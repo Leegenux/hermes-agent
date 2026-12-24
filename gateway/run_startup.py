@@ -1604,7 +1604,8 @@ class GatewayStartupMixin:
         # rows: only this pass tells the store which sessions have spooled rows, and a live row
         # written first would get a lower row id than them for good.
         with _log_suppressed(logging.WARNING, "Pending-message recovery failed: %s"):
-            recover_gateway_pending(self)
+            if not getattr(self, "_startup_spool_replayed", False):
+                recover_gateway_pending(self)
         # Auto-resume restart-interrupted sessions (ledger-answered ones were cleared above); a failed
         # auto-resume stays visible on the next user message.
         self._schedule_resume_pending_sessions()
@@ -1719,9 +1720,15 @@ class GatewayStartupMixin:
 
     async def start(self) -> bool:
         """Start the gateway and all configured platform adapters."""
+        success = False
         try:
-            return await self._start_impl()
+            success = await self._start_impl()
+            return success
         finally:
+            if getattr(self, "_early_local_authorities", None) and (
+                    not success or not getattr(self, "_running", False) or self._startup_should_abort()):
+                if self.session_runtime_descriptor.get("state") == "ready":
+                    self.session_runtime_descriptor.update(state="failed", capabilities=[])
             # Every startup path (early aborts included) ends here: bound startup on the latest
             # diagnostic snapshot once, instead of flushing at each return.
             await self._start_flush_runtime_status()
@@ -1755,6 +1762,12 @@ class GatewayStartupMixin:
             return True
         if await self._abort_startup_if_shutdown_requested():
             return True
+        if _pending_connects:
+            from gateway.run_runtime import open_desktop_during_connect
+            with _log_suppressed(logging.WARNING, "Desktop pre-connect deferred to normal startup: %s"):
+                await open_desktop_during_connect(self)
+            if await self._abort_startup_if_shutdown_requested():
+                return True
         _raw = await self._start_connect_pending(_pending_connects)
         if _raw is None:
             return True
