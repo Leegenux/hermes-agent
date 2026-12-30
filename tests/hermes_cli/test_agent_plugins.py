@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -101,7 +102,7 @@ def test_server_declaration_joins_mcp_and_preserves_liveness(tmp_path: Path) -> 
         tmp_path / "plugin.json",
         _manifest(extensions={
             "com.nousresearch.hermes": {"servers": {"worker": {
-                "app": {"darwin": {"presence": "executable", "location": str(app)}},
+                "app": {sys.platform: {"presence": "executable", "location": str(app)}},
                 "requires": {"app": True},
                 "liveness": {"kind": "static"},
             }}}

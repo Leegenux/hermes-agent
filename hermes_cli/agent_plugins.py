@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import atexit
 import ipaddress
 import json
 import os
 import re
+import shutil
+import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +17,8 @@ from urllib.parse import urlsplit
 
 from agent.skill_utils import yaml_load
 from hermes_platform.declaration import Declaration, parse_declaration
+from pm.filesystem import is_junction
+from pm.store import tree_digest
 
 _HERMES_EXTENSION = "com.nousresearch.hermes"
 _LIVENESS: dict[str, dict] = {}
@@ -456,8 +461,50 @@ def _reject_sse(server: Mapping[str, Any]) -> None:
     raise ValueError("portable sse transport is not supported")
 
 
+_stdio_images: dict[tuple[Path, str], tempfile.TemporaryDirectory] = {}
+_stdio_images_lock = threading.Lock()
+
+
+def _package_files(directory: str, names: list[str]) -> set[str]:
+    # Never materialize a link target (including a junction) into the executable copy.
+    for name in names:
+        path = Path(directory) / name
+        if path.is_symlink() or is_junction(path):
+            raise OSError("linked plugin content cannot be staged for hot replacement")
+    return {"__pycache__"}
+
+
+def _stdio_runtime_root(root: Path) -> Path:
+    """Keep Windows child cwd and executable handles off the replaceable install.
+
+    A live child can outlast rediscovery. Keep its private generation until process
+    exit, and keep the launch identity stable across unrelated plugin reloads.
+    """
+    with _stdio_images_lock:
+        digest = tree_digest(root)
+        key = (root, digest)
+        previous = _stdio_images.get(key)
+        if previous is not None and tree_digest(Path(previous.name)) == digest:
+            return Path(previous.name)
+        image = tempfile.TemporaryDirectory(prefix="hermes-mcp-", ignore_cleanup_errors=True)
+        destination = Path(image.name)
+        try:
+            shutil.copytree(root, destination, dirs_exist_ok=True, symlinks=True, ignore=_package_files)
+            if tree_digest(destination) != digest:
+                raise OSError("plugin changed while preparing its MCP runtime")
+        except BaseException:
+            image.cleanup()
+            raise
+        if previous is not None:
+            # A child wrote into its copy. Rebuilding it must not delete files
+            # underneath that child before the MCP manager switches generations.
+            atexit.register(previous.cleanup)
+        _stdio_images[key] = image
+        return destination
+
+
 def _discover_mcp(root: Path, data_root: Path, diagnostics: list[AgentPluginDiagnostic], *,
-                  create_data: bool = True) -> dict[str, dict[str, Any]]:
+                  create_data: bool = True, runtime: bool = False) -> dict[str, dict[str, Any]]:
     mcp_path = root / "mcp.json"
     if not mcp_path.exists() and not mcp_path.is_symlink():
         return {}
@@ -475,6 +522,13 @@ def _discover_mcp(root: Path, data_root: Path, diagnostics: list[AgentPluginDiag
     except ValueError as exc:
         diagnostics.append(AgentPluginDiagnostic("mcp", str(exc)))
         return {}
+    if runtime and os.name == "nt" and any(
+            isinstance(server, dict) and server.get("type") == "stdio" for server in servers.values()):
+        try:
+            root = _stdio_runtime_root(root)
+        except OSError as exc:
+            diagnostics.append(AgentPluginDiagnostic(
+                "mcp", f"Using installed files; hot update may need a restart: {exc}"))
     translators = {"stdio": lambda server: _translate_stdio(server, root, data_root, create_data),
                    "streamable-http": _translate_remote, "sse": _reject_sse}
     translated: dict[str, dict[str, Any]] = {}
@@ -500,12 +554,12 @@ def _validate_root(plugin_root: Path) -> tuple[Path, dict, list[AgentPluginDiagn
     return root, *_validate_manifest(root)
 
 
-def load_agent_plugin(plugin_root: Path, data_root: Path) -> AgentPluginPackage:
+def load_agent_plugin(plugin_root: Path, data_root: Path, *, runtime: bool = False) -> AgentPluginPackage:
     """Validate and translate one installed Agent Plugins v1 package."""
     root, manifest, diagnostics = _validate_root(plugin_root)
     resolved_data = Path(data_root).resolve(strict=False)
     skills = _discover_skills(root, diagnostics)
-    mcp_servers = _discover_mcp(root, resolved_data, diagnostics)
+    mcp_servers = _discover_mcp(root, resolved_data, diagnostics, runtime=runtime)
     for name, tier in _server_trust(manifest, mcp_servers).items():
         mcp_servers[name] = {**mcp_servers[name], "trust": tier}
     for name, timeout in _server_timeouts(manifest, mcp_servers).items():

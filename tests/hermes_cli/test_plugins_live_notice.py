@@ -10,12 +10,29 @@ from __future__ import annotations
 import pytest
 
 from agent.prompt_builder import CONTROL_FRAME_OPENERS
-from hermes_cli.plugins_activation_live import live_notice
+from hermes_cli.plugins_activation_live import connect_plugin_mcp, live_notice
 from tools.registry import registry
 
 SKILL = "blender:blender"
 TOOLS = ["mcp__blender__execute_blender_code", "mcp__blender__get_objects_summary",
          "mcp__blender__render_viewport_to_path"]
+
+
+def test_activation_rechecks_live_stdio_before_registration(monkeypatch):
+    from tools.mcp import manager, transport
+    from tools.connectors import mcp
+
+    calls = []
+    portable = {"worker": {"command": "python", "cwd": "new"},
+                "other": {"command": "python", "cwd": "elsewhere"}}
+    monkeypatch.setattr(transport, "_load_mcp_config", lambda: portable)
+    monkeypatch.setattr(manager, "restart_mcp_servers_with_new_inputs",
+                        lambda names: calls.append(("refresh", names)))
+    monkeypatch.setattr(manager, "register_mcp_servers", lambda cfg: calls.append(("register", set(cfg))))
+    monkeypatch.setattr(mcp, "_registered_tool_names", lambda name: ["mcp__worker__ping"])
+    rows = connect_plugin_mcp({"deferred": {"mcp_servers": ["worker"]}}, portable)
+    assert calls == [("refresh", {"worker"}), ("register", {"worker"})]
+    assert rows[0]["connected"]
 
 
 @pytest.fixture

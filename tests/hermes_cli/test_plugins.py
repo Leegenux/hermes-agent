@@ -2,6 +2,8 @@
 
 import logging
 import json
+import shutil
+import subprocess
 import sys
 import threading
 import types
@@ -33,6 +35,51 @@ from hermes_cli.middleware import (
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.platforms("windows")
+def test_running_portable_stdio_does_not_pin_installed_tree(tmp_path, monkeypatch):
+    from hermes_cli import plugins as plugins_mod
+    from hermes_cli.agent_plugins import MCP_SCHEMA_V1, PLUGIN_SCHEMA_V1
+
+    home = tmp_path / "home"
+    plugin = home / "plugins" / "worker"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.json").write_text(json.dumps({"$schema": PLUGIN_SCHEMA_V1, "name": "worker"}))
+    (plugin / "mcp.json").write_text(json.dumps({
+        "$schema": MCP_SCHEMA_V1,
+        "mcpServers": {"worker": {"type": "stdio", "command": "python",
+                                  "args": ["${PLUGIN_ROOT}/server.py"]}},
+    }))
+    (plugin / "server.py").write_text("import sys\nprint('ready', flush=True)\nsys.stdin.read()")
+    (home / "config.yaml").write_text("plugins:\n  enabled: [worker]\n")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(plugins_mod, "get_bundled_plugins_dir", lambda: tmp_path / "empty")
+    manager = PluginManager()
+
+    def reload_worker():
+        manager.discover_and_load(force=True)
+        return manager.get_portable_mcp_servers()["worker"]
+
+    old = reload_worker()
+    assert reload_worker() == old
+    with subprocess.Popen([sys.executable, *old["args"]], cwd=old["cwd"], text=True,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        try:
+            assert child.stdout.readline().strip() == "ready"
+            plugin.rename(home / ".previous")
+            shutil.copytree(home / ".previous", plugin)
+            (plugin / "server.py").write_text("print('new')")
+            new = reload_worker()
+            assert new["cwd"] != old["cwd"]
+            assert new["env"]["PLUGIN_ROOT"] == new["cwd"]
+            assert new["env"]["PLUGIN_DATA"] == old["env"]["PLUGIN_DATA"]
+            assert Path(new["args"][0]).read_text() == "print('new')"
+            assert "ready" in Path(old["args"][0]).read_text()
+            assert child.poll() is None
+        finally:
+            child.communicate(timeout=10)
+            manager.unload("worker")
 
 
 def test_portable_data_namespace_is_ascii_safe():
@@ -171,7 +218,7 @@ class TestPluginDiscovery:
                 "$schema": PLUGIN_SCHEMA_V1,
                 "name": "portable.test",
                 "extensions": {"com.nousresearch.hermes": {"servers": {"worker": {
-                    "app": {"darwin": {"presence": "executable", "location": str(app)}},
+                    "app": {sys.platform: {"presence": "executable", "location": str(app)}},
                     "requires": {"app": True},
                     "liveness": {"kind": "static"},
                 }}}},

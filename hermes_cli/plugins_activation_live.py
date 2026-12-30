@@ -29,8 +29,14 @@ def connect_plugin_mcp(activation: dict[str, Any], portable: dict[str, dict[str,
         return []
     try:
         from tools.mcp.transport import _filter_suspicious_mcp_servers, _load_mcp_config
-        from tools.mcp.manager import register_mcp_servers
+        from tools.mcp.manager import register_mcp_servers, restart_mcp_servers_with_new_inputs
         configured = _load_mcp_config()
+        # Registration alone keeps a connected server by name, even after an
+        # update moved its stdio command, environment or working directory.
+        stdio = {n for n in names if portable.get(n, {}).get("command")
+                 and configured.get(n, {}).get("cwd") == portable[n].get("cwd")}
+        if stdio:
+            restart_mcp_servers_with_new_inputs(stdio)
     except Exception as exc:
         logger.warning("plugin MCP activation could not read server config: %s", exc)
         return [{"name": n, "connected": False, "tools": [], "error": str(exc)} for n in names]
